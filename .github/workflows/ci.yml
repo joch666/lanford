@@ -34,7 +34,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -103,5 +103,5 @@ jobs:
           options=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "Lanford $GITHUB_REF_NAME" --generate-notes \
+            --verify-tag --title "Lanford $GITHUB_REF_NAME" --notes-from-tag \
             "${options[@]}" lanford-* SHA256SUMS

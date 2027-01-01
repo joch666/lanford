@@ -86,6 +86,45 @@ async fn same_port_supports_http_early_data_and_fragmented_socks_with_half_close
 }
 
 #[tokio::test]
+async fn large_bidirectional_transfer_survives_backpressure_and_half_close() {
+    let (proxy, _stop) = proxy("rules:\n  - MATCH,DIRECT").await;
+    let target = listener().await;
+    let address = target.local_addr().unwrap();
+    let payload: Vec<_> = (0..2_100_023).map(|n| (n % 251) as u8).collect();
+    timeout(WAIT * 2, async {
+        let mut client = http_request(proxy, &address.to_string(), b"head").await;
+        let (mut server, _) = target.accept().await.unwrap();
+        expect(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+        expect(&mut server, b"head").await;
+        let (mut read, mut write) = client.split();
+        let (mut incoming, mut outgoing) = server.split();
+        tokio::join!(
+            async {
+                write.write_all(&payload).await.unwrap();
+                write.shutdown().await.unwrap();
+            },
+            async {
+                let mut reply = Vec::new();
+                read.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply.strip_suffix(b"last").unwrap(), payload);
+            },
+            async {
+                outgoing.write_all(&payload).await.unwrap();
+                let mut body = Vec::new();
+                incoming.read_to_end(&mut body).await.unwrap();
+                assert_eq!(body, payload);
+                // The download half must still work after its bulk buffer expires.
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+                outgoing.write_all(b"last").await.unwrap();
+                outgoing.shutdown().await.unwrap();
+            }
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn policy_denial_and_bad_requests_are_local() {
     let (proxy, _stop) = proxy("rules:\n  - MATCH,REJECT").await;
     let mut http = http_request(proxy, "blocked.invalid:443", b"").await;

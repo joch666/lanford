@@ -1,7 +1,7 @@
 use std::{future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -221,8 +221,51 @@ async fn relay(
         timeout(DIAL, upstream.write_all(&early)).await??;
     }
     drop(early);
-    copy_bidirectional(&mut client, &mut upstream).await?;
+    let (client_rx, client_tx) = client.split();
+    let (upstream_rx, upstream_tx) = tokio::io::split(upstream);
+    tokio::try_join!(
+        transfer(client_rx, upstream_tx),
+        transfer(upstream_rx, client_tx)
+    )?;
     Ok(())
+}
+
+// Each half owns only its outstanding write. A FIN closes that direction
+// while the peer may still have a response to send.
+async fn transfer(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    const SMALL: usize = 2048;
+    const LARGE: usize = 65536;
+    let mut buffer = vec![0; SMALL];
+    let mut full = false;
+    loop {
+        let n = if buffer.len() == SMALL {
+            reader.read(&mut buffer).await?
+        } else {
+            // A bulk transfer can turn into an idle keep-alive. Release its
+            // oversized allocation without interrupting the TCP connection.
+            match timeout(Duration::from_secs(2), reader.read(&mut buffer)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    buffer = vec![0; SMALL];
+                    full = false;
+                    continue;
+                }
+            }
+        };
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        writer.write_all(&buffer[..n]).await?;
+        if full && n == buffer.len() && buffer.len() < LARGE {
+            buffer = vec![0; (buffer.len() * 4).min(LARGE)];
+            full = false;
+        } else {
+            full = n == buffer.len();
+        }
+    }
 }
 
 // None represents an explicit policy rejection. Never fall back to DIRECT on errors.

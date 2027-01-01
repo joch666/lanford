@@ -6,7 +6,14 @@ Lanford is a TCP proxy core written in Rust. It accepts SOCKS5 and HTTP CONNECT 
 
 ## Quick start
 
-Install the stable Rust toolchain. From the repository root, check the [sample configuration](examples/config.yaml) and start the proxy.
+Download the archive for your platform from [GitHub Releases](https://github.com/joch666/lanford/releases). Extract it and run these commands from the extracted directory. In Windows PowerShell, use `.\lanford.exe` in place of `./lanford`.
+
+```sh
+./lanford check -c examples/config.yaml
+./lanford run -c examples/config.yaml
+```
+
+To run from source, install the stable Rust toolchain. From the repository root, check the [sample configuration](examples/config.yaml) and start the proxy.
 
 ```sh
 cargo run --locked -- check -c examples/config.yaml

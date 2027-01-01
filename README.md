@@ -6,7 +6,14 @@ Lanford 是用 Rust 编写的 TCP 代理内核。它可以在同一端口接收 
 
 ## 快速开始
 
-安装 Rust 稳定版，在项目根目录检查示例配置并启动代理。
+从 [GitHub Releases](https://github.com/joch666/lanford/releases) 下载适用于本机的压缩包，解压后在该目录执行以下命令。Windows PowerShell 下将 `./lanford` 换成 `.\lanford.exe`。
+
+```sh
+./lanford check -c examples/config.yaml
+./lanford run -c examples/config.yaml
+```
+
+从源码运行时，安装 Rust 稳定版，在项目根目录执行以下命令。
 
 ```sh
 cargo run --locked -- check -c examples/config.yaml
