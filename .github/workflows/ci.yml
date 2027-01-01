@@ -102,6 +102,16 @@ jobs:
           sha256sum lanford-* > SHA256SUMS
           options=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
+          git_api="repos/$GITHUB_REPOSITORY/git"
+          ref=$(gh api "$git_api/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          if [[ "$ref" == "$GITHUB_SHA" ]]; then
+            options+=(--generate-notes)
+          else
+            # An annotated tag has a separate object pointing to the tested commit.
+            test "$(gh api "$git_api/tags/$ref" --jq .object.sha)" = "$GITHUB_SHA"
+            gh api "$git_api/tags/$ref" --jq .message > ../notes.md
+            options+=(--notes-file ../notes.md)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "Lanford $GITHUB_REF_NAME" --notes-from-tag \
+            --verify-tag --title "Lanford $GITHUB_REF_NAME" \
             "${options[@]}" lanford-* SHA256SUMS
