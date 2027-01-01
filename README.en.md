@@ -1,0 +1,66 @@
+# Lanford
+
+[简体中文](README.md) · **English**
+
+Lanford is a TCP proxy core written in Rust. It accepts SOCKS5 and HTTP CONNECT requests on the same port. Based on the destination domain, IP range, or port, Lanford can connect directly, reject the request, or route it through an upstream SOCKS5 proxy.
+
+## Quick start
+
+Install the stable Rust toolchain. From the repository root, check the [sample configuration](examples/config.yaml) and start the proxy.
+
+```sh
+cargo run --locked -- check -c examples/config.yaml
+cargo run --locked --release -- run -c examples/config.yaml
+```
+
+Set your application's SOCKS5 or HTTP CONNECT proxy to `127.0.0.1:7890`. The sample rejects connections to `blocked.test` and its subdomains. All other connections go directly to their destinations. Press Ctrl+C to stop Lanford.
+
+To omit `-c`, save your configuration as `config.yaml` in the repository root. Keep passwords and controller secrets out of version control.
+
+## Preview routing offline
+
+Before applying new rules, compare how two configurations would route the same request.
+
+```sh
+cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --candidate examples/upstream.yaml
+```
+
+In this example, the outbound changes from `DIRECT` to `local-socks`. The preview makes no network requests. If the result is `needs_dns`, add `--ip 192.0.2.1` to supply a simulated DNS answer.
+
+To run the [upstream example](examples/upstream.yaml), start a SOCKS5 proxy at `127.0.0.1:1080` or change the node's `server` and `port` to match your upstream.
+
+## Configuration
+
+| Setting | Supported values and behavior |
+| --- | --- |
+| Listeners | `mixed-port` accepts both protocols. Use `socks-port` for SOCKS5 or `port` for HTTP CONNECT. All proxy listeners bind to `127.0.0.1`. |
+| Outbounds | `DIRECT`, `REJECT`, and SOCKS5 proxies with optional username and password authentication. |
+| Proxy groups | `select` groups can contain other groups as long as there are no cycles. Lanford selects `default-selected` if set, otherwise the first member. |
+| Rules | `DOMAIN`, `DOMAIN-SUFFIX`, `IP-CIDR`, `IP-CIDR6`, single-port `DST-PORT`, and `MATCH`. |
+
+The first matching rule wins. The last rule must be `MATCH`. On destination IP rules, `no-resolve` prevents that rule from triggering a DNS lookup. It can still match an address obtained earlier. If an upstream fails, Lanford does not fall back to a direct connection.
+
+This development build supports TCP tunnels only. Plain HTTP forwarding, UDP, and TUN are currently unsupported.
+
+## Local control API
+
+The controller is disabled by default. To enable it, add `external-controller: 127.0.0.1:9090` and a randomly generated `secret` at the top level of your configuration. Include the `Authorization: Bearer <secret>` header in every HTTP request and WebSocket handshake.
+
+| Operation | Endpoints |
+| --- | --- |
+| Check version and capabilities | `GET /version`, `GET /lanford/v1/capabilities` |
+| List proxies and select a group member | `GET /proxies`, `GET /proxies/{name}`, `PUT /proxies/{name}` |
+| Inspect rules and preview routing | `GET /rules`, `POST /lanford/v1/routes/preview` |
+| Validate, read, or reload configuration | `POST /lanford/v1/config/validate`, `GET /configs`, `PUT /configs` |
+| List connections, inspect a routing decision, or close a connection | `GET /connections`, `GET /lanford/v1/connections/{id}/decision`, `DELETE /connections/{id}` |
+| Stream traffic statistics and logs | `WS /traffic`, `WS /logs` |
+
+Send request bodies as JSON. For example, with the upstream configuration, send `{"name":"DIRECT"}` to `PUT /proxies/select-exit` to switch the group to a direct connection. To reload the configuration, send `{"payload":"<complete YAML text>"}` to `PUT /configs`. Pass the `ETag` from the corresponding read request in the `If-Match` header to avoid overwriting another client's changes.
+
+Group changes and reloads affect only new connections. They do not update the configuration file. Changing a listener port or the controller secret requires a restart.
+
+On Windows under heavy load, opening a new controller connection for every request can time out. Reuse HTTP connections when possible.
+
+## License
+
+[MIT](LICENSE)

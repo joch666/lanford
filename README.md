@@ -1,5 +1,7 @@
 # 澜渡 · Lanford
 
+**简体中文** · [English](README.en.md)
+
 Lanford 是用 Rust 编写的 TCP 代理内核。它可以在同一端口接收 SOCKS5 和 HTTP CONNECT 请求，按域名、IP 网段或目标端口选择直连、拒绝或 SOCKS5 上游。
 
 ## 快速开始
@@ -45,7 +47,7 @@ cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --cand
 | 操作 | 接口 |
 | --- | --- |
 | 查询版本和可用功能 | `GET /version`、`GET /lanford/v1/capabilities` |
-| 查询或切换策略组 | `GET /proxies`、`PUT /proxies/{name}` |
+| 查询或切换策略组 | `GET /proxies`、`GET /proxies/{name}`、`PUT /proxies/{name}` |
 | 查看规则、预演分流 | `GET /rules`、`POST /lanford/v1/routes/preview` |
 | 校验、读取或重载配置 | `POST /lanford/v1/config/validate`、`GET /configs`、`PUT /configs` |
 | 查询或关闭连接 | `GET /connections`、`GET /lanford/v1/connections/{id}/decision`、`DELETE /connections/{id}` |
