@@ -57,6 +57,17 @@ cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --cand
 
 切换和重载只影响新连接，不会写回配置文件。更改监听端口或控制密钥需要重启。Windows 高并发场景下，频繁新建控制连接可能超时，建议复用 HTTP 连接。
 
+## 本机性能测试
+
+安装 Python 3.10 或更高版本与 `psutil` 后，在仓库根目录运行以下命令。
+
+```sh
+cargo build --release --locked --bin lanford --example loopback
+python benches/compare.py --transport socks5 --rounds 3
+```
+
+脚本会对比裸 TCP 和 Lanford 的回环性能。可用 `--transport http` 测试 HTTP CONNECT，或用 `--mihomo <可执行文件路径>` 加入本地对照。脚本仅使用临时配置。每行 JSON 记录一组参数或一次测量，包含接收端吞吐、进程 CPU 和内存、短连接延迟或失败数。出现端口不足时请等端口释放后重测。
+
 ## 许可证
 
 [MIT](LICENSE)

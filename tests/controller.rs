@@ -498,14 +498,25 @@ async fn reload_100k_rules_while_forwarding() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "1000 loopback tunnels, 20 hot reloads, run separately in release mode"]
 async fn reload_under_1000_tunnels() {
+    stress_reload(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "reconnect on every control request while 1000 tunnels are active"]
+async fn reconnect_under_1000_tunnels() {
+    stress_reload(false).await;
+}
+
+async fn stress_reload(reuse: bool) {
     use futures_util::stream;
     use std::time::Instant;
     use tokio::{sync::watch, task::JoinSet};
 
     let mut s = Server::start().await;
-    // Keep control transport setup outside the timed HTTP reload. Other tests
-    // create independent clients on every operation, including racing writers.
-    s.persistent = Some(Mutex::new(s.open_control().await));
+    // Compare a single control connection with a fresh one for every request.
+    if reuse {
+        s.persistent = Some(Mutex::new(s.open_control().await));
+    }
     let inputs = [large_config(&s, "B"), large_config(&s, "A")];
     let mut tag = s.get("/configs").await.tag;
     let tunnels: Vec<_> = stream::iter(0..1000)

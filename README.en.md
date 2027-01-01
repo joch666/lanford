@@ -61,6 +61,17 @@ Group changes and reloads affect only new connections. They do not update the co
 
 On Windows under heavy load, opening a new controller connection for every request can time out. Reuse HTTP connections when possible.
 
+## Local benchmarks
+
+With Python 3.10 or later and `psutil` installed, run these commands from the repository root.
+
+```sh
+cargo build --release --locked --bin lanford --example loopback
+python benches/compare.py --transport socks5 --rounds 3
+```
+
+The script compares raw TCP and Lanford on loopback using temporary configurations. Use `--transport http` for HTTP CONNECT or add `--mihomo <path-to-binary>` to include a local reference. Each JSON line contains the run settings or one measurement. The results cover receiver throughput, process CPU time and memory, short connection latency, and failures. If local ports run out, wait for them to become available before repeating the test.
+
 ## License
 
 [MIT](LICENSE)
