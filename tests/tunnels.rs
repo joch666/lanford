@@ -1,0 +1,156 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use lanford::{Config, Inbound, Proxy};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn proxy(yaml: &str) -> (SocketAddr, oneshot::Sender<()>) {
+    let socket = listener().await;
+    let addr = socket.local_addr().unwrap();
+    let config = Config::from_yaml(&format!("mixed-port: 7890\n{yaml}")).unwrap();
+    let (stop, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        Proxy::new(config)
+            .serve(socket, Inbound::Mixed, async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    (addr, stop)
+}
+
+async fn expect(stream: &mut TcpStream, bytes: &[u8]) {
+    let mut actual = vec![0; bytes.len()];
+    timeout(WAIT, stream.read_exact(&mut actual))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, bytes);
+}
+
+async fn http_request(proxy: SocketAddr, target: &str, payload: &[u8]) -> TcpStream {
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").into_bytes();
+    request.extend_from_slice(payload);
+    client.write_all(&request).await.unwrap();
+    client
+}
+
+#[tokio::test]
+async fn same_port_supports_http_early_data_and_fragmented_socks_with_half_close() {
+    let (proxy, _stop) = proxy("rules:\n  - MATCH,DIRECT").await;
+    let server = listener().await;
+    let target = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut conn, _) = server.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            conn.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"hello");
+            conn.write_all(b"world").await.unwrap();
+        }
+    });
+    let mut client = http_request(proxy, &target.to_string(), b"hello").await;
+    client.shutdown().await.unwrap();
+    expect(
+        &mut client,
+        b"HTTP/1.1 200 Connection Established\r\n\r\nworld",
+    )
+    .await;
+
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    expect(&mut client, &[5, 0]).await;
+    for part in [
+        &[5, 1, 0, 1][..],
+        &[127, 0, 0, 1],
+        &target.port().to_be_bytes(),
+        b"hello",
+    ] {
+        client.write_all(part).await.unwrap();
+    }
+    client.shutdown().await.unwrap();
+    expect(&mut client, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    expect(&mut client, b"world").await;
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn policy_denial_and_bad_requests_are_local() {
+    let (proxy, _stop) = proxy("rules:\n  - MATCH,REJECT").await;
+    let mut http = http_request(proxy, "blocked.invalid:443", b"").await;
+    expect(&mut http, b"HTTP/1.1 403").await;
+
+    let mut socks = TcpStream::connect(proxy).await.unwrap();
+    socks
+        .write_all(&[5, 1, 0, 5, 1, 0, 3, 3, b'a', b'.', b'b', 0, 80])
+        .await
+        .unwrap();
+    expect(&mut socks, &[5, 0, 5, 2]).await;
+
+    let mut invalid = TcpStream::connect(proxy).await.unwrap();
+    invalid.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    expect(&mut invalid, b"HTTP/1.1 400").await;
+
+    let mut unsupported = TcpStream::connect(proxy).await.unwrap();
+    unsupported.write_all(&[5, 1, 2]).await.unwrap();
+    expect(&mut unsupported, &[5, 255]).await;
+}
+
+fn via(port: u16) -> String {
+    format!(
+        "proxies:\n  - {{name: upstream, type: socks5, server: 127.0.0.1, port: {port}, username: test, password: demo}}\nproxy-groups:\n  - {{name: group, type: select, proxies: [upstream, DIRECT]}}\nrules:\n  - MATCH,group"
+    )
+}
+
+#[tokio::test]
+async fn socks_upstream_receives_domain_and_preserves_greeting() {
+    let upstream = listener().await;
+    let (proxy, _stop) = proxy(&via(upstream.local_addr().unwrap().port())).await;
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = upstream.accept().await.unwrap();
+        expect(&mut sock, &[5, 1, 2]).await;
+        sock.write_all(&[5, 2]).await.unwrap();
+        expect(&mut sock, b"\x01\x04test\x04demo").await;
+        sock.write_all(&[1, 0]).await.unwrap();
+        expect(&mut sock, b"\x05\x01\x00\x03\x0csite.invalid\x01\xbb").await;
+        sock.write_all(b"\x05\x00\x00\x03\x03a.b\x00\x50greeting")
+            .await
+            .unwrap();
+        expect(&mut sock, b"hey").await;
+    });
+    let mut client = http_request(proxy, "site.invalid:443", b"hey").await;
+    expect(
+        &mut client,
+        b"HTTP/1.1 200 Connection Established\r\n\r\ngreeting",
+    )
+    .await;
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn upstream_failure_never_connects_directly() {
+    let upstream = listener().await;
+    let target = listener().await;
+    let (proxy, _stop) = proxy(&via(upstream.local_addr().unwrap().port())).await;
+    let mut client = http_request(proxy, &target.local_addr().unwrap().to_string(), b"").await;
+    let (mut sock, _) = timeout(WAIT, upstream.accept()).await.unwrap().unwrap();
+    expect(&mut sock, &[5, 1, 2]).await;
+    sock.write_all(&[5, 255]).await.unwrap();
+    expect(&mut client, b"HTTP/1.1 502").await;
+    assert!(
+        timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err()
+    );
+}

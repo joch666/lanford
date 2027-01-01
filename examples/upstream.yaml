@@ -1,0 +1,19 @@
+# 演示如何把 example.org 交给另一个本机 SOCKS5 服务。
+# 请按实际情况修改上游端口。上游不可用时请求会失败。
+mixed-port: 7890
+proxies:
+  - name: local-socks
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: select-exit
+    type: select
+    proxies: [local-socks, DIRECT]
+    default-selected: local-socks
+rules:
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - DOMAIN-SUFFIX,example.org,select-exit
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - MATCH,DIRECT

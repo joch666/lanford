@@ -1,0 +1,7 @@
+/target/
+/config.yaml
+/config.yml
+/.env
+/.idea/
+/.vscode/
+*.log

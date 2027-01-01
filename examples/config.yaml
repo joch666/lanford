@@ -1,0 +1,9 @@
+# 仅绑定 127.0.0.1。默认直连，拒绝示例域名。
+mixed-port: 7890
+allow-lan: false
+mode: rule
+rules:
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - MATCH,DIRECT

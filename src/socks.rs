@@ -1,0 +1,110 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use anyhow::{Result, bail, ensure};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::{Target, config::Node, target::Host};
+
+pub async fn reply(stream: &mut TcpStream, status: u8) -> std::io::Result<()> {
+    stream.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await
+}
+
+// The mixed-port detector already consumed the version byte.
+pub async fn accept(stream: &mut TcpStream) -> Result<Target> {
+    let n = stream.read_u8().await? as usize;
+    let mut buf = [0; 255];
+    stream.read_exact(&mut buf[..n]).await?;
+    if !buf[..n].contains(&0) {
+        stream.write_all(&[5, 255]).await?;
+        bail!("client does not offer no-auth SOCKS5");
+    }
+    stream.write_all(&[5, 0]).await?;
+    let mut head = [0; 4];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 5 || head[2] != 0 || head[1] != 1 {
+        reply(stream, if head[1] != 1 { 7 } else { 1 }).await?;
+        bail!("invalid or unsupported SOCKS request");
+    }
+    let target = match head[3] {
+        1 => Target::address(
+            Ipv4Addr::from(stream.read_u32().await?).into(),
+            stream.read_u16().await?,
+        ),
+        4 => Target::address(
+            Ipv6Addr::from(stream.read_u128().await?).into(),
+            stream.read_u16().await?,
+        ),
+        3 => {
+            let len = stream.read_u8().await? as usize;
+            stream.read_exact(&mut buf[..len]).await?;
+            let port = stream.read_u16().await?;
+            std::str::from_utf8(&buf[..len])
+                .map_err(Into::into)
+                .and_then(|name| Target::new(name, port))
+        }
+        _ => {
+            reply(stream, 8).await?;
+            bail!("unsupported SOCKS address type");
+        }
+    };
+    if target.is_err() {
+        reply(stream, 1).await?;
+    }
+    target
+}
+
+fn push_field(frame: &mut Vec<u8>, value: &str) {
+    // Lengths were bounded by the config and target parsers.
+    frame.push(value.len() as u8);
+    frame.extend_from_slice(value.as_bytes());
+}
+
+pub async fn connect(node: &Node, target: &Target) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    stream.set_nodelay(true)?;
+    let method = if node.username.is_some() { 2 } else { 0 };
+    stream.write_all(&[5, 1, method]).await?;
+    let mut response = [0; 2];
+    stream.read_exact(&mut response).await?;
+    ensure!(response == [5, method], "SOCKS upstream rejected method");
+    if let (Some(user), Some(password)) = (&node.username, &node.password) {
+        let mut auth = vec![1];
+        push_field(&mut auth, user);
+        push_field(&mut auth, password);
+        stream.write_all(&auth).await?;
+        stream.read_exact(&mut response).await?;
+        ensure!(response == [1, 0], "SOCKS upstream rejected credentials");
+    }
+    let mut frame = vec![5, 1, 0];
+    match &target.host {
+        Host::Ip(std::net::IpAddr::V4(ip)) => {
+            frame.push(1);
+            frame.extend_from_slice(&ip.octets());
+        }
+        Host::Ip(std::net::IpAddr::V6(ip)) => {
+            frame.push(4);
+            frame.extend_from_slice(&ip.octets());
+        }
+        Host::Domain(host) => {
+            frame.push(3);
+            push_field(&mut frame, host);
+        }
+    }
+    frame.extend_from_slice(&target.port.to_be_bytes());
+    stream.write_all(&frame).await?;
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).await?;
+    ensure!(header[..3] == [5, 0, 0], "upstream CONNECT failed");
+    let length = match header[3] {
+        1 => 4,
+        4 => 16,
+        3 => stream.read_u8().await? as usize,
+        _ => bail!("invalid upstream address type"),
+    };
+    ensure!(length != 0, "invalid bound address");
+    // Read exactly BND.ADDR and BND.PORT, leaving any server greeting intact.
+    let mut rest = [0; 257];
+    stream.read_exact(&mut rest[..length + 2]).await?;
+    Ok(stream)
+}
