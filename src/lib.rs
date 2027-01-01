@@ -7,6 +7,7 @@ mod proxy;
 mod router;
 mod runtime;
 mod socks;
+mod ss;
 mod target;
 
 pub use config::{Config, Inbound};

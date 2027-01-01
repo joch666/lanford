@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -49,7 +49,9 @@ struct FileConfig {
     #[serde(default)]
     log_level: Level,
     #[serde(default)]
-    proxies: Vec<Node>,
+    proxies: Vec<RawNode>,
+    #[serde(default)]
+    proxy_providers: HashMap<String, FileProvider>,
     #[serde(default)]
     proxy_groups: Vec<Group>,
     rules: Vec<String>,
@@ -57,14 +59,74 @@ struct FileConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Node {
+struct FileProvider {
+    #[serde(rename = "type")]
+    kind: String,
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeList {
+    proxies: Vec<RawNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNode {
     name: String,
     #[serde(rename = "type")]
     kind: String,
-    pub server: String,
-    pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<String>,
+    server: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    cipher: Option<String>,
+}
+
+pub(crate) enum Node {
+    Socks5(SocksNode),
+    Shadowsocks(Box<shadowsocks::ServerConfig>),
+}
+
+pub(crate) struct SocksNode {
+    pub endpoint: Target,
+    pub credentials: Option<(String, String)>,
+}
+
+impl RawNode {
+    fn compile(self) -> Result<(String, Node)> {
+        let endpoint = Target::new(&self.server, self.port)?;
+        let node = match self.kind.as_str() {
+            "socks5" => {
+                ensure!(self.cipher.is_none(), "unexpected cipher for socks5");
+                let credentials = match (self.username, self.password) {
+                    (None, None) => None,
+                    (Some(u), Some(p))
+                        if (1..=255).contains(&u.len()) && (1..=255).contains(&p.len()) =>
+                    {
+                        Some((u, p))
+                    }
+                    _ => anyhow::bail!("supply both username and password (1..255 bytes)"),
+                };
+                Node::Socks5(SocksNode {
+                    endpoint,
+                    credentials,
+                })
+            }
+            "ss" => {
+                ensure!(self.username.is_none(), "unexpected username for ss");
+                let cipher = self.cipher.context("missing ss cipher")?;
+                let password = self
+                    .password
+                    .filter(|p| !p.is_empty())
+                    .context("missing ss password")?;
+                Node::Shadowsocks(Box::new(crate::ss::server(endpoint, &cipher, password)?))
+            }
+            _ => anyhow::bail!("expected socks5 or ss"),
+        };
+        Ok((self.name, node))
+    }
 }
 
 #[derive(Deserialize)]
@@ -73,7 +135,10 @@ pub(crate) struct Group {
     name: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     pub proxies: Vec<String>,
+    #[serde(default, rename = "use")]
+    providers: Vec<String>,
     #[serde(rename = "default-selected")]
     default_selected: Option<String>,
 }
@@ -101,17 +166,45 @@ fn valid_name(name: &str) -> bool {
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut text = String::new();
-        std::fs::File::open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?
-            .take(MAX_CONFIG as u64 + 1)
-            .read_to_string(&mut text)?;
-        Self::from_yaml(&text).with_context(|| path.display().to_string())
+        let text = read_file(path, MAX_CONFIG)?;
+        Self::compile(&text, None, |_, relative, limit| {
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let file = parent.join(relative).canonicalize()?;
+            let base = parent.join(".").canonicalize()?;
+            ensure!(
+                file.starts_with(&base),
+                "provider outside configuration directory"
+            );
+            read_file(&file, limit)
+        })
+        .with_context(|| path.display().to_string())
     }
 
     pub fn from_yaml(text: &str) -> Result<Self> {
+        Self::from_bundle(text, HashMap::new(), None)
+    }
+
+    // Control requests only consume the supplied bundle. A remote path must
+    // never cause a filesystem read during validation, preview or reload.
+    pub(crate) fn from_bundle(
+        text: &str,
+        mut providers: HashMap<String, String>,
+        previous: Option<&Config>,
+    ) -> Result<Self> {
+        let next = Self::compile(text, previous, |name, _, _| {
+            providers.remove(name).context("missing provider payload")
+        })?;
+        ensure!(providers.is_empty(), "undeclared provider payload");
+        Ok(next)
+    }
+
+    fn compile(
+        text: &str,
+        previous: Option<&Config>,
+        mut load: impl FnMut(&str, &Path, usize) -> Result<String>,
+    ) -> Result<Self> {
         ensure!(text.len() <= MAX_CONFIG, "configuration exceeds 16 MiB");
-        let raw: FileConfig = serde_yaml_ng::from_str(text)?;
+        let mut raw: FileConfig = serde_yaml_ng::from_str(text)?;
         ensure!(!raw.allow_lan, "allow-lan must be false");
         ensure!(
             matches!(raw.mode.as_deref(), None | Some("rule")),
@@ -153,6 +246,47 @@ impl Config {
             _ => anyhow::bail!("external-controller and secret must be provided together"),
         };
 
+        let mut remaining = MAX_CONFIG - text.len();
+        let mut members = HashMap::new();
+        for (name, provider) in raw.proxy_providers {
+            ensure!(
+                valid_name(&name) && provider.kind == "file",
+                "expected a named file provider"
+            );
+            ensure!(
+                !provider.path.as_os_str().is_empty()
+                    && provider
+                        .path
+                        .components()
+                        .all(|p| matches!(p, Component::Normal(_) | Component::CurDir)),
+                "expected a relative provider path"
+            );
+            let body = load(&name, &provider.path, remaining)
+                .with_context(|| format!("provider {name}"))?;
+            remaining = remaining
+                .checked_sub(body.len())
+                .context("configuration and providers exceed 16 MiB")?;
+            let list: NodeList = serde_yaml_ng::from_str(&body)
+                .map_err(|_| anyhow::anyhow!("invalid node list in provider {name}"))?;
+            ensure!(!list.proxies.is_empty(), "empty provider {name}");
+            let start = raw.proxies.len();
+            raw.proxies.extend(list.proxies);
+            members.insert(name, start..raw.proxies.len());
+        }
+        let mut member_budget = MAX_CONFIG;
+        for group in &mut raw.proxy_groups {
+            let mut seen = HashSet::new();
+            for provider in &group.providers {
+                ensure!(seen.insert(provider), "duplicate group provider");
+                let range = members.get(provider).context("unknown group provider")?;
+                for node in &raw.proxies[range.clone()] {
+                    member_budget = member_budget
+                        .checked_sub(size_of::<String>() + node.name.len())
+                        .context("expanded provider memberships exceed 16 MiB")?;
+                    group.proxies.push(node.name.clone());
+                }
+            }
+        }
         let mut names = HashSet::from(["DIRECT".to_owned(), "REJECT".to_owned()]);
         let mut nodes = HashMap::new();
         for (i, node) in raw.proxies.into_iter().enumerate() {
@@ -160,18 +294,8 @@ impl Config {
                 valid_name(&node.name) && names.insert(node.name.clone()),
                 "proxies[{i}]: invalid or duplicate name"
             );
-            ensure!(node.kind == "socks5", "proxies[{i}]: expected socks5");
-            Target::new(&node.server, node.port).with_context(|| format!("proxies[{i}]"))?;
-            ensure!(
-                match (&node.username, &node.password) {
-                    (None, None) => true,
-                    (Some(u), Some(p)) =>
-                        (1..=255).contains(&u.len()) && (1..=255).contains(&p.len()),
-                    _ => false,
-                },
-                "proxies[{i}]: supply both username and password (1..255 bytes)"
-            );
-            nodes.insert(node.name.clone(), node);
+            let (name, compiled) = node.compile().with_context(|| format!("proxies[{i}]"))?;
+            nodes.insert(name, compiled);
         }
 
         let mut groups = HashMap::new();
@@ -196,21 +320,31 @@ impl Config {
         for name in groups.keys() {
             validate_group(name, &groups, &names, &mut depths, &mut Vec::new())?;
         }
-        let router = Router::compile(&raw.rules, |name| names.contains(name))?;
+        let known = |name: &str| names.contains(name);
+        let (router, rules) = if let Some(old) =
+            previous.filter(|old| !raw.rules.is_empty() && raw.rules == *old.rules)
+        {
+            old.router.validate_policies(known)?;
+            (old.router.clone(), old.rules.clone())
+        } else {
+            let router = Arc::new(Router::compile(&raw.rules, known)?);
+            let rules = if controller.is_some() {
+                raw.rules
+            } else {
+                Vec::new()
+            };
+            (router, Arc::new(rules))
+        };
         let mut config = Self {
             listeners,
             nodes: Arc::new(nodes),
             log_level: raw.log_level,
-            rules: Arc::new(if controller.is_some() {
-                raw.rules
-            } else {
-                Vec::new()
-            }),
+            rules,
             controller,
             groups: Arc::new(groups),
             overrides: HashMap::new(),
             selections: HashMap::new(),
-            router: Arc::new(router),
+            router,
         };
         config.flatten();
         Ok(config)
@@ -285,6 +419,24 @@ impl Config {
     }
 }
 
+fn read_file(path: &Path, max: usize) -> Result<String> {
+    ensure!(
+        path.is_file(),
+        "expected a regular file: {}",
+        path.display()
+    );
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
+        .take(max as u64 + 1)
+        .read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= max,
+        "configuration and providers exceed 16 MiB"
+    );
+    Ok(text)
+}
+
 // Check unselected branches too. Cached depths include the entire subtree.
 fn validate_group<'a>(
     name: &'a str,
@@ -310,4 +462,39 @@ fn validate_group<'a>(
     ensure!(depth <= 64, "too many nested groups at {name}");
     depths.insert(name, depth);
     Ok(depth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_indexes_only_for_identical_rules_with_valid_policies() {
+        let text = "mixed-port: 7890\nexternal-controller: 127.0.0.1:9090\nsecret: test-only\nproxies:\n  - {name: n, type: socks5, server: 127.0.0.1, port: 1080}\nrules:\n  - MATCH,n";
+        let original = Config::from_yaml(text).unwrap();
+        let compile = |yaml: &str| Config::from_bundle(yaml, HashMap::new(), Some(&original));
+        let changed = compile(&text.replace("1080", "1081")).unwrap();
+        assert!(Arc::ptr_eq(&original.router, &changed.router));
+        assert!(Arc::ptr_eq(&original.rules, &changed.rules));
+        assert!(compile(&text.replace("name: n", "name: m")).is_err());
+        let rerouted = compile(&text.replace("MATCH,n", "MATCH,REJECT")).unwrap();
+        assert!(!Arc::ptr_eq(&original.router, &rerouted.router));
+    }
+
+    #[test]
+    fn provider_paths_are_relative_and_only_loaded_for_file_configs() {
+        let yaml = include_str!("../examples/provider.yaml");
+        let config = Config::load("examples/provider.yaml").unwrap();
+        assert_eq!(config.selected("exit"), Some("local-ss"));
+        assert!(Config::from_yaml(yaml).is_err());
+        for path in ["../nodes.yaml", "/nodes.yaml", "sub/../../nodes.yaml"] {
+            let providers = HashMap::from([(
+                "local".to_owned(),
+                include_str!("../examples/nodes.yaml").to_owned(),
+            )]);
+            assert!(
+                Config::from_bundle(&yaml.replace("nodes.yaml", path), providers, None).is_err()
+            );
+        }
+    }
 }

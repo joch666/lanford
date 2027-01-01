@@ -2,7 +2,9 @@
 
 [简体中文](README.md) · **English**
 
-Lanford is a TCP proxy core written in Rust. It accepts SOCKS5 and HTTP CONNECT requests on the same port. Based on the destination domain, IP range, or port, Lanford can connect directly, reject the request, or route it through an upstream SOCKS5 proxy.
+Lanford is a TCP proxy core written in Rust. It accepts SOCKS5 and HTTP CONNECT requests on the same port. Based on the destination domain, IP range, or port, Lanford can connect directly, reject the request, or route it through a SOCKS5 or Shadowsocks proxy.
+
+Shadowsocks and file providers are available in `0.2.0-dev`. Build from source to try them. The `v0.1.0-alpha.1` archives predate these features.
 
 ## Quick start
 
@@ -41,13 +43,25 @@ To run the [upstream example](examples/upstream.yaml), start a SOCKS5 proxy at `
 | Setting | Supported values and behavior |
 | --- | --- |
 | Listeners | `mixed-port` accepts both protocols. Use `socks-port` for SOCKS5 or `port` for HTTP CONNECT. All proxy listeners bind to `127.0.0.1`. |
-| Outbounds | `DIRECT`, `REJECT`, and SOCKS5 proxies with optional username and password authentication. |
+| Outbounds | `DIRECT`, `REJECT`, SOCKS5 with optional username and password authentication, and Shadowsocks AEAD. |
 | Proxy groups | `select` groups can contain other groups as long as there are no cycles. Lanford selects `default-selected` if set, otherwise the first member. |
 | Rules | `DOMAIN`, `DOMAIN-SUFFIX`, `IP-CIDR`, `IP-CIDR6`, single-port `DST-PORT`, and `MATCH`. |
 
 The first matching rule wins. The last rule must be `MATCH`. On destination IP rules, `no-resolve` prevents that rule from triggering a DNS lookup. It can still match an address obtained earlier. If an upstream fails, Lanford does not fall back to a direct connection.
 
 This development build supports TCP tunnels only. Plain HTTP forwarding, UDP, and TUN are currently unsupported.
+
+## Shadowsocks and file providers
+
+Add a `type: ss` entry under `proxies`. Supported ciphers are `aes-128-gcm`, `aes-256-gcm`, and `chacha20-ietf-poly1305`. Set the server, port, and password in your own private copy.
+
+The [provider example](examples/provider.yaml) loads a [node list](examples/nodes.yaml) through `proxy-providers`. Paths are relative to the main configuration file and must stay within its directory tree. A group's `use` list appends nodes in provider order after any explicit members. Check the selected route offline with this command.
+
+```sh
+cargo run --locked -- preview -c examples/provider.yaml example.org:443
+```
+
+Update the file yourself or through your client. Automatic subscription downloads are currently unsupported. For API validation, preview, or reload, submit the main YAML string as `payload` and a map of provider names to YAML strings as `providers`. The example uses `{"local":"<contents of nodes.yaml>"}`. The API never opens a path supplied in a request. The combined configuration and provider limit is 16 MiB. A failed update keeps the previous configuration active.
 
 ## Local control API
 

@@ -1,15 +1,16 @@
 use std::{future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use tokio_util::either::Either;
 
 use crate::{
     Config, Decision, Inbound, Target,
-    config::Level,
+    config::{Level, Node},
     connections::{Metered, Route},
     control, http,
     runtime::{Runtime, Snapshot},
@@ -150,12 +151,16 @@ impl Proxy {
 async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Result<()> {
     client.set_nodelay(true)?;
     let (is_socks, target, early) = timeout(HANDSHAKE, async {
-        let first = client.read_u8().await?;
+        let mut input = BufReader::with_capacity(512, &mut client);
+        let first = input.read_u8().await?;
         let is_socks = first == 5;
         match (kind, is_socks) {
             (Inbound::Http, true) | (Inbound::Socks5, false) => bail!("unexpected protocol"),
-            (_, true) => Ok((true, socks::accept(&mut client).await?, Vec::new())),
-            (_, false) => match http::accept(&mut client, first).await {
+            (_, true) => {
+                let target = socks::accept(&mut input).await?;
+                Ok((true, target, input.buffer().to_vec()))
+            }
+            (_, false) => match http::accept(input, first).await {
                 Ok((target, early)) => Ok((false, target, early)),
                 Err(err) => {
                     client
@@ -174,20 +179,18 @@ async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Res
         timeout(DIAL, connect(&snapshot, &target)).await
     };
     let (status, line) = match &dial {
-        Ok(Ok(Some(_))) => (0, "200 Connection Established"),
+        Ok(Ok(Some(_))) => (0, "HTTP/1.1 200 Connection Established\r\n\r\n"),
         Ok(Ok(None)) => {
             runtime.log(Level::Info, "connection rejected by policy");
-            (2, "403 Forbidden")
+            (2, "HTTP/1.1 403 Forbidden\r\n\r\n")
         }
-        Ok(Err(_)) => (1, "502 Bad Gateway"),
-        Err(_) => (6, "504 Gateway Timeout"),
+        Ok(Err(_)) => (1, "HTTP/1.1 502 Bad Gateway\r\n\r\n"),
+        Err(_) => (6, "HTTP/1.1 504 Gateway Timeout\r\n\r\n"),
     };
     if is_socks {
         socks::reply(&mut client, status).await?;
     } else {
-        client
-            .write_all(format!("HTTP/1.1 {line}\r\n\r\n").as_bytes())
-            .await?;
+        client.write_all(line.as_bytes()).await?;
     }
     if let Some((upstream, route)) = dial?? {
         if let Some(route) = route {
@@ -205,9 +208,25 @@ async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Res
                 _ = entry.conn.cancel.notified() => (),
             }
             runtime.log(Level::Debug, "tunnel closed");
+        } else if let Either::Left(mut stream) = upstream {
+            write_early(&mut stream, &early).await?;
+            drop(early);
+            let (client_rx, client_tx) = client.split();
+            let (server_rx, server_tx) = stream.split();
+            tokio::try_join!(
+                transfer(client_rx, server_tx),
+                transfer(server_rx, client_tx)
+            )?;
         } else {
             relay(client, upstream, early).await?;
         }
+    }
+    Ok(())
+}
+
+async fn write_early(writer: &mut (impl AsyncWrite + Unpin), early: &[u8]) -> Result<()> {
+    if !early.is_empty() {
+        timeout(DIAL, writer.write_all(early)).await??;
     }
     Ok(())
 }
@@ -217,9 +236,7 @@ async fn relay(
     mut upstream: impl AsyncRead + AsyncWrite + Unpin,
     early: Vec<u8>,
 ) -> Result<()> {
-    if !early.is_empty() {
-        timeout(DIAL, upstream.write_all(&early)).await??;
-    }
+    write_early(&mut upstream, &early).await?;
     drop(early);
     let (client_rx, client_tx) = client.split();
     let (upstream_rx, upstream_tx) = tokio::io::split(upstream);
@@ -268,11 +285,20 @@ async fn transfer(
     }
 }
 
+pub(crate) async fn dial_tcp(target: &Target) -> std::io::Result<TcpStream> {
+    match &target.host {
+        Host::Ip(ip) => TcpStream::connect((*ip, target.port)).await,
+        Host::Domain(name) => TcpStream::connect((name.as_str(), target.port)).await,
+    }
+}
+
+type Upstream = Either<TcpStream, Box<shadowsocks::ProxyClientStream<TcpStream>>>;
+
 // None represents an explicit policy rejection. Never fall back to DIRECT on errors.
 async fn connect(
     snapshot: &Snapshot,
     target: &Target,
-) -> Result<Option<(TcpStream, Option<Route>)>> {
+) -> Result<Option<(Upstream, Option<Route>)>> {
     let config = &snapshot.config;
     let mut decision = config.decide(target, None);
     let pinned;
@@ -301,21 +327,24 @@ async fn connect(
     };
     let stream = match outbound {
         "REJECT" => return Ok(None),
-        "DIRECT" => match &destination.host {
-            Host::Ip(ip) => TcpStream::connect((*ip, destination.port)).await?,
-            Host::Domain(name) => TcpStream::connect((name.as_str(), destination.port)).await?,
+        "DIRECT" => Either::Left(dial_tcp(destination).await?),
+        name => match config.nodes.get(name).context("missing node")? {
+            Node::Socks5(node) => Either::Left(socks::connect(node, destination).await?),
+            Node::Shadowsocks(server) => {
+                Either::Right(crate::ss::connect(server, destination).await?)
+            }
         },
-        name => {
-            socks::connect(config.nodes.get(name).context("missing node")?, destination).await?
-        }
     };
-    stream.set_nodelay(true)?;
+    if let Either::Left(tcp) = &stream {
+        tcp.set_nodelay(true)?;
+    }
     let route = config.controller.as_ref().map(|_| {
         let ip = match &destination.host {
             Host::Ip(ip) => Some(*ip),
-            Host::Domain(_) if outbound == "DIRECT" => {
-                stream.peer_addr().ok().map(|addr| addr.ip())
-            }
+            Host::Domain(_) if outbound == "DIRECT" => match &stream {
+                Either::Left(tcp) => tcp.peer_addr().ok().map(|addr| addr.ip()),
+                Either::Right(_) => None,
+            },
             Host::Domain(_) => None,
         };
         Route::capture(

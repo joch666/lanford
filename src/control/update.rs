@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -17,6 +18,8 @@ use crate::{Config, Decision, config::Level, runtime::Snapshot};
 #[serde(deny_unknown_fields)]
 pub(super) struct Payload {
     payload: String,
+    #[serde(default)]
+    providers: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +32,8 @@ pub(super) struct Choice {
 #[serde(deny_unknown_fields)]
 pub(super) struct Preview {
     payload: Option<String>,
+    #[serde(default)]
+    providers: HashMap<String, String>,
     samples: Vec<Sample>,
 }
 
@@ -54,8 +59,8 @@ fn invalid_json(error: JsonRejection) -> ApiError {
     )
 }
 
-fn compile(payload: &str) -> Result<Config> {
-    Config::from_yaml(payload).map_err(|err| {
+fn compile(payload: &str, providers: HashMap<String, String>, current: &Config) -> Result<Config> {
+    Config::from_bundle(payload, providers, Some(current)).map_err(|err| {
         // Deserializer messages can echo an invalid scalar, including a credential.
         if let Some(yaml) = err.downcast_ref::<serde_yaml_ng::Error>() {
             let location = yaml
@@ -109,7 +114,7 @@ pub(super) async fn reload(
     let base = s.clone();
     let next = app
         .work(move || {
-            let mut config = compile(&input.payload)?;
+            let mut config = compile(&input.payload, input.providers, &base.config)?;
             if requires_restart(&base.config, &config) {
                 return Err(ApiError(
                     StatusCode::CONFLICT,
@@ -155,7 +160,7 @@ pub(super) async fn validate(State(app): State<App>, body: Body<Payload>) -> Res
     let revision = s.number;
     let restart = app
         .work(move || {
-            let next = compile(&input.payload)?;
+            let next = compile(&input.payload, input.providers, &s.config)?;
             Ok(requires_restart(&s.config, &next))
         })
         .await?;
@@ -174,7 +179,15 @@ pub(super) async fn preview(State(app): State<App>, body: Body<Preview>) -> Resu
     let revision = s.number;
     let result = app
         .work(move || {
-            let mut candidate = input.payload.as_deref().map(compile).transpose()?;
+            let mut candidate = match input.payload {
+                Some(payload) => Some(compile(&payload, input.providers, &s.config)?),
+                None if input.providers.is_empty() => None,
+                None => {
+                    return Err(ApiError::invalid(
+                        "providers require a configuration payload",
+                    ));
+                }
+            };
             if let Some(next) = candidate.as_mut() {
                 next.inherit_choices(&s.config);
             }

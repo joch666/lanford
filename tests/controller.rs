@@ -315,6 +315,65 @@ async fn authenticate_validate_preview_and_guard_writes() {
 }
 
 #[tokio::test]
+async fn provider_bundle_is_previewed_and_published_atomically() {
+    let s = Server::start().await;
+    let base = s.get("/configs").await.tag;
+    let mut existing = s.tunnel(b'A').await;
+    let prefix = s.yaml.split_once("proxies:").unwrap().0;
+    let yaml = format!(
+        "{prefix}proxy-providers:
+  feed: {{type: file, path: nodes.yaml}}
+proxy-groups:
+  - {{name: outer, type: select, use: [feed]}}
+rules:
+  - MATCH,outer"
+    );
+    let list = "proxies:
+  - {name: edge, type: ss, server: 127.0.0.1, port: 8100, cipher: aes-128-gcm, password: test-node-password}";
+    let bundle = json!({"payload":yaml, "providers":{"feed":list}});
+    let valid = s
+        .request("POST /lanford/v1/config/validate", AUTH, bundle.clone())
+        .await;
+    assert_eq!(valid.data["valid"], true);
+    let mut input = bundle.clone();
+    input["samples"] = json!([{"target":"site.invalid:443"}]);
+    let preview = s
+        .request("POST /lanford/v1/routes/preview", AUTH, input)
+        .await;
+    assert_eq!(preview.data["results"][0]["candidate"]["outbound"], "edge");
+    assert_eq!(s.get("/configs").await.tag, base);
+    let published = s.put("/configs", bundle, &base).await;
+    assert_eq!(published.code, 204);
+    let node = s.get("/proxies/edge").await;
+    assert_eq!(node.data["type"], "Shadowsocks");
+    assert_eq!(node.data["udp"], false);
+    assert!(
+        !s.get("/proxies")
+            .await
+            .data
+            .to_string()
+            .contains("test-node-password")
+    );
+    for bad in [
+        json!({"payload":yaml}),
+        json!({"payload":yaml,"providers":{"feed":"proxies: []"}}),
+        json!({"payload":yaml,"providers":{"feed":list,"extra":list}}),
+        json!({"payload":yaml,"providers":{"feed":list.replace("aes-128-gcm","none")}}),
+        json!({"payload":yaml,"providers":{"feed":list.replace("name: edge","name: outer")}}),
+        json!({"payload":yaml.replace("name: outer","name: other"),"providers":{"feed":list}}),
+    ] {
+        let response = s.put("/configs", bad, &published.tag).await;
+        assert_eq!(response.code, 422);
+        assert!(!response.data.to_string().contains("test-node-password"));
+        assert_eq!(s.get("/configs").await.tag, published.tag);
+    }
+    existing.write_all(b"still connected").await.unwrap();
+    expect(&mut existing, b"still connected").await;
+    drop(existing);
+    s.shutdown().await;
+}
+
+#[tokio::test]
 async fn live_switch_reload_and_close_preserve_the_other_tunnel() {
     let s = Server::start().await;
     let mut first = s.tunnel(b'A').await;

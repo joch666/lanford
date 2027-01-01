@@ -55,9 +55,10 @@ struct Path {
 }
 
 impl Path {
-    async fn dial(self) -> Result<TcpStream> {
+    async fn dial(self) -> Result<(TcpStream, Instant)> {
         let port = self.via.map_or(self.target, |(_, port)| port);
         let mut stream = TcpStream::connect((LOCAL, port)).await?;
+        let connected = Instant::now();
         stream.set_nodelay(true)?;
         match self.via {
             None => {}
@@ -100,7 +101,7 @@ impl Path {
                 stream.read_exact(&mut [0; 257][..len + 2]).await?;
             }
         }
-        Ok(stream)
+        Ok((stream, connected))
     }
 }
 
@@ -126,17 +127,21 @@ async fn serve_echo(listener: TcpListener) -> io::Result<()> {
     }
 }
 
-fn percentile(sorted: &[u128], p: usize) -> Option<u128> {
+fn percentile(sorted: &[u32], p: usize) -> Option<u32> {
     sorted
         .get((sorted.len() * p).div_ceil(100).checked_sub(1)?)
         .copied()
+}
+
+fn micros(elapsed: Duration) -> u32 {
+    elapsed.as_micros().try_into().unwrap_or(u32::MAX)
 }
 
 // Start on a fixed schedule. Include client queueing, dialing and negotiation in latency.
 async fn short(path: Path, run: &Run) -> Result<Value> {
     let count = run.seconds * run.rate;
     let mut pending = JoinSet::new();
-    let mut times = Vec::with_capacity(count as usize);
+    let mut times = [const { Vec::new() }; 5];
     let mut first_error = None;
     let mut port_errors = 0;
     let mut timeouts = 0;
@@ -148,15 +153,28 @@ async fn short(path: Path, run: &Run) -> Result<Value> {
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
         pending.spawn(async move {
             timeout_at(due + LIMIT, async {
-                let mut conn = path.dial().await?;
+                let dispatched = Instant::now();
+                let (mut conn, connected) = path.dial().await?;
+                let negotiated = Instant::now();
                 echo(&mut conn, id).await?;
-                Ok::<_, anyhow::Error>(due.elapsed().as_micros())
+                let done = Instant::now();
+                Ok::<_, anyhow::Error>([
+                    micros(done - due),
+                    micros(dispatched - due),
+                    micros(connected - dispatched),
+                    micros(negotiated - connected),
+                    micros(done - negotiated),
+                ])
             })
             .await
         });
         while !pending.is_empty() && (id + 1 == count || pending.len() >= 4096) {
             match pending.join_next().await.unwrap()? {
-                Ok(Ok(us)) => times.push(us),
+                Ok(Ok(sample)) => {
+                    for (series, value) in times.iter_mut().zip(sample) {
+                        series.push(value);
+                    }
+                }
                 Err(_) => timeouts += 1,
                 Ok(Err(error)) => {
                     if error.downcast_ref::<io::Error>().is_some_and(|e| {
@@ -172,17 +190,23 @@ async fn short(path: Path, run: &Run) -> Result<Value> {
             }
         }
     }
-    times.sort_unstable();
-    Ok(
-        json!({"scheduled":count,"ok":times.len(),"failed":count as usize-times.len(),
-        "timeouts":timeouts,"port_errors":port_errors,"first_error":first_error,
-        "p50_us":percentile(&times,50),"p95_us":percentile(&times,95),"p99_us":percentile(&times,99)}),
-    )
+    for series in &mut times {
+        series.sort_unstable();
+    }
+    let [total, dispatch, connect, handshake, echo] = times;
+    Ok(json!({
+        "scheduled":count, "ok":total.len(), "failed":count as usize-total.len(),
+        "timeouts":timeouts, "port_errors":port_errors, "first_error":first_error,
+        "p50_us":percentile(&total,50), "p95_us":percentile(&total,95),
+        "p99_us":percentile(&total,99), "dispatch_p99_us":percentile(&dispatch,99),
+        "connect_p99_us":percentile(&connect,99), "handshake_p99_us":percentile(&handshake,99),
+        "echo_p99_us":percentile(&echo,99)
+    }))
 }
 
 // Send the ID before waiting for the target accept. Some proxies dial lazily.
 async fn pair(path: Path, listener: &TcpListener, id: u32) -> Result<(TcpStream, TcpStream)> {
-    let mut client = path.dial().await?;
+    let (mut client, _) = path.dial().await?;
     client.write_u32(id).await?;
     let (mut server, _) = listener.accept().await?;
     server.set_nodelay(true)?;

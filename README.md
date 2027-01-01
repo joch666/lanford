@@ -2,7 +2,9 @@
 
 **简体中文** · [English](README.en.md)
 
-Lanford 是用 Rust 编写的 TCP 代理内核。它可以在同一端口接收 SOCKS5 和 HTTP CONNECT 请求，按域名、IP 网段或目标端口选择直连、拒绝或 SOCKS5 上游。
+Lanford 是用 Rust 编写的 TCP 代理内核。它可以在同一端口接收 SOCKS5 和 HTTP CONNECT 请求，按域名、IP 网段或目标端口选择直连、拒绝、SOCKS5 或 Shadowsocks 上游。
+
+Shadowsocks 和文件节点列表从 `0.2.0-dev` 开始支持。使用这些功能请从源码构建，`v0.1.0-alpha.1` 发布包尚未包含它们。
 
 ## 快速开始
 
@@ -39,13 +41,25 @@ cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --cand
 | 配置项 | 支持范围 |
 | --- | --- |
 | 入站 | `mixed-port`、`socks-port`、`port`，只监听 `127.0.0.1` |
-| 出站 | `DIRECT`、`REJECT`、SOCKS5 上游，可选用户名和密码 |
+| 出站 | `DIRECT`、`REJECT`、SOCKS5（可选用户名和密码）、Shadowsocks AEAD |
 | 策略组 | `select`，支持无循环的嵌套分组。优先使用 `default-selected`，否则选第一个成员 |
 | 规则 | `DOMAIN`、`DOMAIN-SUFFIX`、`IP-CIDR`、`IP-CIDR6`、单端口 `DST-PORT`、`MATCH` |
 
 按配置顺序匹配，最后一条必须是 `MATCH`。目标 IP 规则支持 `no-resolve`。上游连接失败时不会自动直连。
 
 当前开发版仅支持 TCP 隧道，暂不支持普通 HTTP 转发、UDP 或 TUN。
+
+## Shadowsocks 和节点列表
+
+可直接在 `proxies` 下添加 `type: ss` 节点。支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`。请在自己的配置副本中填写服务地址、端口和密码。
+
+[主配置示例](examples/provider.yaml) 通过 `proxy-providers` 引用[节点列表](examples/nodes.yaml)。文件路径相对于主配置，必须位于同一目录或子目录。策略组的 `use` 会按顺序把节点追加到显式成员之后。可离线运行以下命令确认出口。
+
+```sh
+cargo run --locked -- preview -c examples/provider.yaml example.org:443
+```
+
+目前由用户或客户端更新本地文件，内核不会自动下载订阅。通过控制接口校验、预演或重载时，请同时提交 `payload`（主配置 YAML 文本）和 `providers`（名称到节点列表 YAML 文本的映射）。例如示例配置对应的映射为 `{"local":"<nodes.yaml 文件内容>"}`。接口不读取请求中指定的本地路径。配置和节点列表合计上限为 16 MiB。更新失败时沿用原配置。
 
 ## 本地控制
 

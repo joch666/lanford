@@ -1,0 +1,11 @@
+mixed-port: 7890
+proxy-providers:
+  local:
+    type: file
+    path: nodes.yaml
+proxy-groups:
+  - name: exit
+    type: select
+    use: [local]
+rules:
+  - MATCH,exit

@@ -1,17 +1,17 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Result, bail, ensure};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::{Target, config::Node, target::Host};
+use crate::{Target, config::SocksNode, target::Host};
 
-pub async fn reply(stream: &mut TcpStream, status: u8) -> std::io::Result<()> {
+pub async fn reply(stream: &mut (impl AsyncWrite + Unpin), status: u8) -> std::io::Result<()> {
     stream.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
 // The mixed-port detector already consumed the version byte.
-pub async fn accept(stream: &mut TcpStream) -> Result<Target> {
+pub async fn accept(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Target> {
     let n = stream.read_u8().await? as usize;
     let mut buf = [0; 255];
     stream.read_exact(&mut buf[..n]).await?;
@@ -60,15 +60,15 @@ fn push_field(frame: &mut Vec<u8>, value: &str) {
     frame.extend_from_slice(value.as_bytes());
 }
 
-pub async fn connect(node: &Node, target: &Target) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+pub async fn connect(node: &SocksNode, target: &Target) -> Result<TcpStream> {
+    let mut stream = crate::proxy::dial_tcp(&node.endpoint).await?;
     stream.set_nodelay(true)?;
-    let method = if node.username.is_some() { 2 } else { 0 };
+    let method = if node.credentials.is_some() { 2 } else { 0 };
     stream.write_all(&[5, 1, method]).await?;
     let mut response = [0; 2];
     stream.read_exact(&mut response).await?;
     ensure!(response == [5, method], "SOCKS upstream rejected method");
-    if let (Some(user), Some(password)) = (&node.username, &node.password) {
+    if let Some((user, password)) = &node.credentials {
         let mut auth = vec![1];
         push_field(&mut auth, user);
         push_field(&mut auth, password);
