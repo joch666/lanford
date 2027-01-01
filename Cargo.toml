@@ -2,6 +2,7 @@
 name = "lanford"
 version = "0.1.0-dev"
 edition = "2024"
+license = "MIT"
 publish = false
 description = "A Rust TCP proxy with ordered routing rules and offline policy previews"
 

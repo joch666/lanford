@@ -54,3 +54,7 @@ cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --cand
 写入请求使用 JSON。切换策略组时发送 `{"name":"成员名称"}`，重载时发送 `{"payload":"完整 YAML 文本"}`。将查询返回的 `ETag` 作为 `If-Match` 发送，可防止覆盖其他客户端的更新。
 
 切换和重载只影响新连接，不会写回配置文件。更改监听端口或控制密钥需要重启。Windows 高并发场景下，频繁新建控制连接可能超时，建议复用 HTTP 连接。
+
+## 许可证
+
+[MIT](LICENSE)
