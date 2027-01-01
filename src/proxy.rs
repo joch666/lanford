@@ -1,13 +1,21 @@
 use std::{future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::{Config, Decision, Inbound, Target, http, socks, target::Host};
+use crate::{
+    Config, Decision, Inbound, Target,
+    config::Level,
+    connections::{Metered, Route},
+    control, http,
+    runtime::{Runtime, Snapshot},
+    socks,
+    target::Host,
+};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const DIAL: Duration = Duration::from_secs(10);
@@ -15,14 +23,14 @@ const DRAIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Proxy {
-    config: Arc<Config>,
+    runtime: Arc<Runtime>,
     capacity: Arc<Semaphore>,
 }
 
 impl Proxy {
     pub fn new(config: Config) -> Self {
         Self {
-            config: Arc::new(config),
+            runtime: Arc::new(Runtime::new(config)),
             capacity: Arc::new(Semaphore::new(16384)),
         }
     }
@@ -30,7 +38,14 @@ impl Proxy {
     /// Bind all ports before serving any of them. A partial startup is an error.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
         let mut listeners = Vec::new();
-        for &(kind, port) in &self.config.listeners {
+        let (ports, controller) = {
+            let snapshot = self.runtime.active.load();
+            (
+                snapshot.config.listeners.clone(),
+                snapshot.config.controller.clone(),
+            )
+        };
+        for (kind, port) in ports {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
                 .await
                 .with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
@@ -38,6 +53,20 @@ impl Proxy {
         }
         let (shutdown, _) = watch::channel(false);
         let mut tasks = JoinSet::new();
+        if let Some(controller) = controller {
+            let listener = TcpListener::bind(controller.address)
+                .await
+                .with_context(|| {
+                    format!("cannot listen on control address {}", controller.address)
+                })?;
+            eprintln!("Controller on {}", listener.local_addr()?);
+            tasks.spawn(control::serve(
+                listener,
+                self.runtime.clone(),
+                controller,
+                shutdown.subscribe(),
+            ));
+        }
         for (kind, listener) in listeners {
             eprintln!("Listening on {} ({kind:?})", listener.local_addr()?);
             let mut signal = shutdown.subscribe();
@@ -97,11 +126,13 @@ impl Proxy {
                     let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
                         continue;
                     };
-                    let config = self.config.clone();
+                    let runtime = self.runtime.clone();
                     sessions.spawn(async move {
                         let _permit = permit;
                         // Client and upstream failures are isolated to their session.
-                        let _ = session(client, kind, &config).await;
+                        if session(client, kind, &runtime).await.is_err() {
+                            runtime.log(Level::Warning, "session failed");
+                        }
                     });
                 }
             }
@@ -116,7 +147,7 @@ impl Proxy {
     }
 }
 
-async fn session(mut client: TcpStream, kind: Inbound, config: &Config) -> Result<()> {
+async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Result<()> {
     client.set_nodelay(true)?;
     let (is_socks, target, early) = timeout(HANDSHAKE, async {
         let first = client.read_u8().await?;
@@ -137,10 +168,17 @@ async fn session(mut client: TcpStream, kind: Inbound, config: &Config) -> Resul
     })
     .await??;
 
-    let dial = timeout(DIAL, connect(config, &target)).await;
+    // Pin one version across DNS and dialing, then release its entire rule set.
+    let dial = {
+        let snapshot = runtime.active.load_full();
+        timeout(DIAL, connect(&snapshot, &target)).await
+    };
     let (status, line) = match &dial {
         Ok(Ok(Some(_))) => (0, "200 Connection Established"),
-        Ok(Ok(None)) => (2, "403 Forbidden"),
+        Ok(Ok(None)) => {
+            runtime.log(Level::Info, "connection rejected by policy");
+            (2, "403 Forbidden")
+        }
         Ok(Err(_)) => (1, "502 Bad Gateway"),
         Err(_) => (6, "504 Gateway Timeout"),
     };
@@ -151,18 +189,48 @@ async fn session(mut client: TcpStream, kind: Inbound, config: &Config) -> Resul
             .write_all(format!("HTTP/1.1 {line}\r\n\r\n").as_bytes())
             .await?;
     }
-    if let Some(mut upstream) = dial?? {
-        if !early.is_empty() {
-            timeout(DIAL, upstream.write_all(&early)).await??;
+    if let Some((upstream, route)) = dial?? {
+        if let Some(route) = route {
+            let kind = if is_socks { "Socks5" } else { "HTTP" };
+            let entry = runtime
+                .connections
+                .register(route, client.peer_addr()?, target, kind);
+            runtime.log(Level::Debug, "tunnel opened");
+            let metered = Metered {
+                stream: upstream,
+                conn: &entry.conn,
+            };
+            tokio::select! {
+                result = relay(client,metered,early) => result?,
+                _ = entry.conn.cancel.notified() => (),
+            }
+            runtime.log(Level::Debug, "tunnel closed");
+        } else {
+            relay(client, upstream, early).await?;
         }
-        drop(early);
-        copy_bidirectional(&mut client, &mut upstream).await?;
     }
     Ok(())
 }
 
+async fn relay(
+    mut client: TcpStream,
+    mut upstream: impl AsyncRead + AsyncWrite + Unpin,
+    early: Vec<u8>,
+) -> Result<()> {
+    if !early.is_empty() {
+        timeout(DIAL, upstream.write_all(&early)).await??;
+    }
+    drop(early);
+    copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
+}
+
 // None represents an explicit policy rejection. Never fall back to DIRECT on errors.
-async fn connect(config: &Config, target: &Target) -> Result<Option<TcpStream>> {
+async fn connect(
+    snapshot: &Snapshot,
+    target: &Target,
+) -> Result<Option<(TcpStream, Option<Route>)>> {
+    let config = &snapshot.config;
     let mut decision = config.decide(target, None);
     let pinned;
     let destination = if matches!(decision, Decision::NeedsDns { .. }) {
@@ -179,7 +247,13 @@ async fn connect(config: &Config, target: &Target) -> Result<Option<TcpStream>> 
     } else {
         target
     };
-    let Decision::Matched { outbound, .. } = decision else {
+    let Decision::Matched {
+        outbound,
+        policy,
+        rule_index,
+        dns_rule_index,
+    } = decision
+    else {
         bail!("unresolved route")
     };
     let stream = match outbound {
@@ -193,5 +267,22 @@ async fn connect(config: &Config, target: &Target) -> Result<Option<TcpStream>> 
         }
     };
     stream.set_nodelay(true)?;
-    Ok(Some(stream))
+    let route = config.controller.as_ref().map(|_| {
+        let ip = match &destination.host {
+            Host::Ip(ip) => Some(*ip),
+            Host::Domain(_) if outbound == "DIRECT" => {
+                stream.peer_addr().ok().map(|addr| addr.ip())
+            }
+            Host::Domain(_) => None,
+        };
+        Route::capture(
+            config,
+            snapshot.number,
+            rule_index,
+            dns_rule_index,
+            ip,
+            policy,
+        )
+    });
+    Ok(Some((stream, route)))
 }

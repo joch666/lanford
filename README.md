@@ -13,7 +13,7 @@ cargo run --locked --release -- run -c examples/config.yaml
 
 将应用的 SOCKS5 或 HTTPS 隧道代理设为 `127.0.0.1:7890`。示例会拒绝 `blocked.test` 及其子域，其余请求直连。按 Ctrl+C 停止。
 
-自用配置可保存为项目根目录下的 `config.yaml`，之后启动时可省略 `-c`。请勿提交含有密码的配置文件。
+自用配置可保存为项目根目录下的 `config.yaml`，之后启动时可省略 `-c`。请勿提交含有密码或控制密钥的配置文件。
 
 ## 离线预演
 
@@ -37,3 +37,20 @@ cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --cand
 按配置顺序匹配，最后一条必须是 `MATCH`。目标 IP 规则支持 `no-resolve`。上游连接失败时不会自动直连。
 
 当前开发版仅支持 TCP 隧道，暂不支持普通 HTTP 转发、UDP 或 TUN。
+
+## 本地控制
+
+控制接口默认关闭。在自用配置顶层添加 `external-controller: 127.0.0.1:9090` 和 `secret`，将 `secret` 设为自行生成的随机密钥。HTTP 请求和 WebSocket 握手均须携带 `Authorization: Bearer <密钥>` 请求头。
+
+| 操作 | 接口 |
+| --- | --- |
+| 查询版本和可用功能 | `GET /version`、`GET /lanford/v1/capabilities` |
+| 查询或切换策略组 | `GET /proxies`、`PUT /proxies/{name}` |
+| 查看规则、预演分流 | `GET /rules`、`POST /lanford/v1/routes/preview` |
+| 校验、读取或重载配置 | `POST /lanford/v1/config/validate`、`GET /configs`、`PUT /configs` |
+| 查询或关闭连接 | `GET /connections`、`GET /lanford/v1/connections/{id}/decision`、`DELETE /connections/{id}` |
+| 订阅实时流量与日志 | `WS /traffic`、`WS /logs` |
+
+写入请求使用 JSON。切换策略组时发送 `{"name":"成员名称"}`，重载时发送 `{"payload":"完整 YAML 文本"}`。将查询返回的 `ETag` 作为 `If-Match` 发送，可防止覆盖其他客户端的更新。
+
+切换和重载只影响新连接，不会写回配置文件。更改监听端口或控制密钥需要重启。Windows 高并发场景下，频繁新建控制连接可能超时，建议复用 HTTP 连接。
