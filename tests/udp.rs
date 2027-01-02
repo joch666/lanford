@@ -37,7 +37,14 @@ async fn direct_reuses_each_flow_and_pins_port_only_after_valid_packet() {
     packet[2] = 0;
     other.send_to(&packet, relay).await.unwrap();
     other.send_to(b"wrong peer", source).await.unwrap();
-    for data in [&[][..], &[7; 32 * 1024][..], b"last"] {
+    // A stock macOS UDP socket rejects a 32 KiB send before it reaches the relay.
+    for data in [
+        &[][..],
+        &[7; 8 * 1024][..],
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        &[7; 32 * 1024][..],
+        b"last",
+    ] {
         assert_eq!(round_trip(&client, relay, &dest, data).await, source);
     }
     if let Ok(v6) = UdpSocket::bind("[::1]:0").await {
