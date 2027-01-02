@@ -1,6 +1,7 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Result, bail, ensure};
+use shadowsocks::relay::socks5::Address;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -10,8 +11,13 @@ pub async fn reply(stream: &mut (impl AsyncWrite + Unpin), status: u8) -> std::i
     stream.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
+pub enum Request {
+    Connect(Target),
+    Associate(SocketAddr),
+}
+
 // The mixed-port detector already consumed the version byte.
-pub async fn accept(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Target> {
+pub async fn accept(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<Request> {
     let n = stream.read_u8().await? as usize;
     let mut buf = [0; 255];
     stream.read_exact(&mut buf[..n]).await?;
@@ -22,9 +28,24 @@ pub async fn accept(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Resul
     stream.write_all(&[5, 0]).await?;
     let mut head = [0; 4];
     stream.read_exact(&mut head).await?;
-    if head[0] != 5 || head[2] != 0 || head[1] != 1 {
-        reply(stream, if head[1] != 1 { 7 } else { 1 }).await?;
+    if head[0] != 5 || head[2] != 0 || !matches!(head[1], 1 | 3) {
+        reply(stream, if !matches!(head[1], 1 | 3) { 7 } else { 1 }).await?;
         bail!("invalid or unsupported SOCKS request");
+    }
+    if head[1] == 3 {
+        // UDP ASSOCIATE names the client's source. Zero asks us to learn its port.
+        let ip = match head[3] {
+            1 => std::net::IpAddr::V4(Ipv4Addr::from(stream.read_u32().await?)),
+            4 => std::net::IpAddr::V6(Ipv6Addr::from(stream.read_u128().await?)),
+            _ => {
+                reply(stream, 8).await?;
+                bail!("expected a UDP client address");
+            }
+        };
+        return Ok(Request::Associate(SocketAddr::new(
+            ip.to_canonical(),
+            stream.read_u16().await?,
+        )));
     }
     let target = match head[3] {
         1 => Target::address(
@@ -51,7 +72,7 @@ pub async fn accept(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Resul
     if target.is_err() {
         reply(stream, 1).await?;
     }
-    target
+    target.map(Request::Connect)
 }
 
 fn push_field(frame: &mut Vec<u8>, value: &str) {
@@ -60,8 +81,8 @@ fn push_field(frame: &mut Vec<u8>, value: &str) {
     frame.extend_from_slice(value.as_bytes());
 }
 
-pub async fn connect(node: &SocksNode, target: &Target) -> Result<TcpStream> {
-    let mut stream = crate::proxy::dial_tcp(&node.endpoint).await?;
+async fn negotiate(node: &SocksNode) -> Result<TcpStream> {
+    let mut stream = crate::dial::tcp(&node.endpoint).await?;
     stream.set_nodelay(true)?;
     let method = if node.credentials.is_some() { 2 } else { 0 };
     stream.write_all(&[5, 1, method]).await?;
@@ -76,6 +97,28 @@ pub async fn connect(node: &SocksNode, target: &Target) -> Result<TcpStream> {
         stream.read_exact(&mut response).await?;
         ensure!(response == [1, 0], "SOCKS upstream rejected credentials");
     }
+    Ok(stream)
+}
+
+pub async fn associate(node: &SocksNode) -> Result<(TcpStream, SocketAddr)> {
+    let mut stream = negotiate(node).await?;
+    stream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let mut header = [0; 3];
+    stream.read_exact(&mut header).await?;
+    ensure!(header == [5, 0, 0], "SOCKS upstream refused UDP");
+    let mut relay = match Address::read_from(&mut stream).await? {
+        Address::SocketAddress(addr) => addr,
+        Address::DomainNameAddress(name, port) => Target::new(&name, port)?.resolve().await?,
+    };
+    ensure!(relay.port() != 0, "invalid UDP relay port");
+    if relay.ip().is_unspecified() {
+        relay.set_ip(stream.peer_addr()?.ip());
+    }
+    Ok((stream, relay))
+}
+
+pub async fn connect(node: &SocksNode, target: &Target) -> Result<TcpStream> {
+    let mut stream = negotiate(node).await?;
     let mut frame = vec![5, 1, 0];
     match &target.host {
         Host::Ip(std::net::IpAddr::V4(ip)) => {

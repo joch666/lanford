@@ -4,7 +4,7 @@ version = "0.2.0-dev"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "A Rust TCP proxy with ordered routing rules and offline policy previews"
+description = "A Rust TCP and UDP proxy with ordered routing rules and offline policy previews"
 
 [dependencies]
 anyhow = "1"
@@ -24,6 +24,7 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

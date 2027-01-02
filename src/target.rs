@@ -1,21 +1,31 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Host {
     Ip(IpAddr),
     Domain(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub(crate) host: Host,
     pub(crate) port: u16,
 }
 
 impl Target {
+    pub(crate) async fn resolve(&self) -> Result<SocketAddr> {
+        match &self.host {
+            Host::Ip(ip) => Ok(SocketAddr::new(*ip, self.port)),
+            Host::Domain(name) => tokio::net::lookup_host((name.as_str(), self.port))
+                .await?
+                .next()
+                .context("empty DNS answer"),
+        }
+    }
+
     pub fn new(host: &str, port: u16) -> Result<Self> {
         ensure!(port != 0, "port must be nonzero");
         let host = host.strip_suffix('.').unwrap_or(host);

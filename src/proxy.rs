@@ -1,8 +1,8 @@
-use std::{future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{borrow::Cow, future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, lookup_host};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -10,8 +10,8 @@ use tokio_util::either::Either;
 
 use crate::{
     Config, Decision, Inbound, Target,
-    config::{Level, Node},
-    connections::{Metered, Route},
+    config::{Level, Protocol},
+    connections::{Connection, Metered, Route},
     control, http,
     runtime::{Runtime, Snapshot},
     socks,
@@ -148,9 +148,9 @@ impl Proxy {
     }
 }
 
-async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Result<()> {
+async fn session(mut client: TcpStream, kind: Inbound, runtime: &Arc<Runtime>) -> Result<()> {
     client.set_nodelay(true)?;
-    let (is_socks, target, early) = timeout(HANDSHAKE, async {
+    let (is_socks, request, early) = timeout(HANDSHAKE, async {
         let mut input = BufReader::with_capacity(512, &mut client);
         let first = input.read_u8().await?;
         let is_socks = first == 5;
@@ -161,7 +161,7 @@ async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Res
                 Ok((true, target, input.buffer().to_vec()))
             }
             (_, false) => match http::accept(input, first).await {
-                Ok((target, early)) => Ok((false, target, early)),
+                Ok((target, early)) => Ok((false, socks::Request::Connect(target), early)),
                 Err(err) => {
                     client
                         .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
@@ -172,6 +172,14 @@ async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Res
         }
     })
     .await??;
+
+    let target = match request {
+        socks::Request::Connect(target) => target,
+        socks::Request::Associate(source) => {
+            ensure!(early.is_empty(), "unexpected UDP control data");
+            return Box::pin(crate::udp::associate(client, source, runtime.clone())).await;
+        }
+    };
 
     // Pin one version across DNS and dialing, then release its entire rule set.
     let dial = {
@@ -195,51 +203,63 @@ async fn session(mut client: TcpStream, kind: Inbound, runtime: &Runtime) -> Res
     if let Some((upstream, route)) = dial?? {
         if let Some(route) = route {
             let kind = if is_socks { "Socks5" } else { "HTTP" };
-            let entry = runtime
-                .connections
-                .register(route, client.peer_addr()?, target, kind);
+            let entry =
+                runtime
+                    .connections
+                    .register(route, client.peer_addr()?, target, kind, "tcp");
             runtime.log(Level::Debug, "tunnel opened");
-            let metered = Metered {
-                stream: upstream,
-                conn: &entry.conn,
-            };
             tokio::select! {
-                result = relay(client,metered,early) => result?,
+                result = relay(client, upstream, early, Some(&entry.conn)) => result?,
                 _ = entry.conn.cancel.notified() => (),
             }
             runtime.log(Level::Debug, "tunnel closed");
-        } else if let Either::Left(mut stream) = upstream {
-            write_early(&mut stream, &early).await?;
-            drop(early);
-            let (client_rx, client_tx) = client.split();
-            let (server_rx, server_tx) = stream.split();
-            tokio::try_join!(
-                transfer(client_rx, server_tx),
-                transfer(server_rx, client_tx)
-            )?;
         } else {
-            relay(client, upstream, early).await?;
+            relay(client, upstream, early, None).await?;
         }
-    }
-    Ok(())
-}
-
-async fn write_early(writer: &mut (impl AsyncWrite + Unpin), early: &[u8]) -> Result<()> {
-    if !early.is_empty() {
-        timeout(DIAL, writer.write_all(early)).await??;
     }
     Ok(())
 }
 
 async fn relay(
     mut client: TcpStream,
-    mut upstream: impl AsyncRead + AsyncWrite + Unpin,
+    upstream: Upstream,
     early: Vec<u8>,
+    conn: Option<&Connection>,
 ) -> Result<()> {
-    write_early(&mut upstream, &early).await?;
+    // Borrow the plain TCP halves even when metering is enabled. Only the
+    // encrypted stream needs Tokio's generic synchronized split.
+    match upstream {
+        Either::Left(mut stream) => {
+            let (reader, writer) = stream.split();
+            pump(&mut client, reader, writer, early, conn).await
+        }
+        Either::Right(stream) => {
+            let (reader, writer) = tokio::io::split(stream);
+            pump(&mut client, reader, writer, early, conn).await
+        }
+    }
+}
+
+async fn pump(
+    client: &mut TcpStream,
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+    early: Vec<u8>,
+    conn: Option<&Connection>,
+) -> Result<()> {
+    let upstream_rx = Metered {
+        stream: reader,
+        conn,
+    };
+    let mut upstream_tx = Metered {
+        stream: writer,
+        conn,
+    };
+    if !early.is_empty() {
+        timeout(DIAL, upstream_tx.write_all(&early)).await??;
+    }
     drop(early);
     let (client_rx, client_tx) = client.split();
-    let (upstream_rx, upstream_tx) = tokio::io::split(upstream);
     tokio::try_join!(
         transfer(client_rx, upstream_tx),
         transfer(upstream_rx, client_tx)
@@ -247,74 +267,77 @@ async fn relay(
     Ok(())
 }
 
-// Each half owns only its outstanding write. A FIN closes that direction
-// while the peer may still have a response to send.
+// The scratch space belongs to one worker and never crosses a suspension.
+// Only an unwritten tail needs to stay with a backpressured connection.
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 64 * 1024]);
+}
+
 async fn transfer(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
-    const SMALL: usize = 2048;
-    const LARGE: usize = 65536;
-    let mut buffer = vec![0; SMALL];
-    let mut full = false;
+    use std::{
+        future::poll_fn,
+        io,
+        pin::Pin,
+        task::{Poll, ready},
+    };
+    use tokio::io::ReadBuf;
     loop {
-        let n = if buffer.len() == SMALL {
-            reader.read(&mut buffer).await?
-        } else {
-            // A bulk transfer can turn into an idle keep-alive. Release its
-            // oversized allocation without interrupting the TCP connection.
-            match timeout(Duration::from_secs(2), reader.read(&mut buffer)).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    buffer = vec![0; SMALL];
-                    full = false;
-                    continue;
+        let tail = poll_fn(|cx| {
+            SCRATCH.with_borrow_mut(|scratch| {
+                loop {
+                    let mut input = ReadBuf::new(scratch);
+                    ready!(Pin::new(&mut reader).poll_read(cx, &mut input))?;
+                    let mut bytes = input.filled();
+                    if bytes.is_empty() {
+                        return Poll::Ready(Ok::<_, io::Error>(None));
+                    }
+                    // Short writes are common with encrypted frames. Keep writing
+                    // in place until the socket or Tokio's cooperative budget stalls.
+                    while !bytes.is_empty() {
+                        match Pin::new(&mut writer).poll_write(cx, bytes) {
+                            Poll::Pending => return Poll::Ready(Ok(Some(bytes.to_vec()))),
+                            Poll::Ready(Ok(0)) => {
+                                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                            }
+                            Poll::Ready(result) => bytes = &bytes[result?..],
+                        }
+                    }
                 }
-            }
-        };
-        if n == 0 {
-            return writer.shutdown().await;
+            })
+        })
+        .await?;
+        match tail {
+            None => return writer.shutdown().await,
+            Some(bytes) => writer.write_all(&bytes).await?,
         }
-        writer.write_all(&buffer[..n]).await?;
-        if full && n == buffer.len() && buffer.len() < LARGE {
-            buffer = vec![0; (buffer.len() * 4).min(LARGE)];
-            full = false;
-        } else {
-            full = n == buffer.len();
-        }
-    }
-}
-
-pub(crate) async fn dial_tcp(target: &Target) -> std::io::Result<TcpStream> {
-    match &target.host {
-        Host::Ip(ip) => TcpStream::connect((*ip, target.port)).await,
-        Host::Domain(name) => TcpStream::connect((name.as_str(), target.port)).await,
     }
 }
 
 type Upstream = Either<TcpStream, Box<shadowsocks::ProxyClientStream<TcpStream>>>;
 
-// None represents an explicit policy rejection. Never fall back to DIRECT on errors.
-async fn connect(
-    snapshot: &Snapshot,
-    target: &Target,
-) -> Result<Option<(Upstream, Option<Route>)>> {
+/// A single decision shared by both transports. If an IP rule caused DNS,
+/// keep that exact address through the dial instead of resolving it twice.
+pub(crate) struct Plan<'a> {
+    pub destination: Cow<'a, Target>,
+    pub outbound: &'a str,
+    pub route: Option<Route>,
+}
+
+pub(crate) async fn resolve<'a>(
+    snapshot: &'a Snapshot,
+    target: &'a Target,
+) -> Result<Option<Plan<'a>>> {
     let config = &snapshot.config;
     let mut decision = config.decide(target, None);
-    let pinned;
     let destination = if matches!(decision, Decision::NeedsDns { .. }) {
-        let Host::Domain(host) = &target.host else {
-            bail!("DNS requested for literal IP")
-        };
-        let addr = lookup_host((host.as_str(), target.port))
-            .await?
-            .next()
-            .context("empty DNS answer")?;
+        let addr = target.resolve().await?;
         decision = config.decide(target, Some(addr.ip()));
-        pinned = Target::address(addr.ip(), target.port)?;
-        &pinned
+        Cow::Owned(Target::address(addr.ip(), target.port)?)
     } else {
-        target
+        Cow::Borrowed(target)
     };
     let Decision::Matched {
         outbound,
@@ -323,28 +346,14 @@ async fn connect(
         dns_rule_index,
     } = decision
     else {
-        bail!("unresolved route")
+        bail!("unresolved route");
     };
-    let stream = match outbound {
-        "REJECT" => return Ok(None),
-        "DIRECT" => Either::Left(dial_tcp(destination).await?),
-        name => match config.nodes.get(name).context("missing node")? {
-            Node::Socks5(node) => Either::Left(socks::connect(node, destination).await?),
-            Node::Shadowsocks(server) => {
-                Either::Right(crate::ss::connect(server, destination).await?)
-            }
-        },
-    };
-    if let Either::Left(tcp) = &stream {
-        tcp.set_nodelay(true)?;
+    if outbound == "REJECT" {
+        return Ok(None);
     }
     let route = config.controller.as_ref().map(|_| {
         let ip = match &destination.host {
             Host::Ip(ip) => Some(*ip),
-            Host::Domain(_) if outbound == "DIRECT" => match &stream {
-                Either::Left(tcp) => tcp.peer_addr().ok().map(|addr| addr.ip()),
-                Either::Right(_) => None,
-            },
             Host::Domain(_) => None,
         };
         Route::capture(
@@ -356,5 +365,48 @@ async fn connect(
             policy,
         )
     });
+    Ok(Some(Plan {
+        destination,
+        outbound,
+        route,
+    }))
+}
+
+async fn connect(
+    snapshot: &Snapshot,
+    target: &Target,
+) -> Result<Option<(Upstream, Option<Route>)>> {
+    let Some(Plan {
+        destination,
+        outbound,
+        mut route,
+    }) = resolve(snapshot, target).await?
+    else {
+        return Ok(None);
+    };
+    let stream = match outbound {
+        "DIRECT" => {
+            let tcp = crate::dial::tcp(&destination).await?;
+            tcp.set_nodelay(true)?;
+            if let Some(route) = &mut route
+                && route.destination.is_none()
+            {
+                route.destination = tcp.peer_addr().ok().map(|addr| addr.ip());
+            }
+            Either::Left(tcp)
+        }
+        name => match &snapshot
+            .config
+            .nodes
+            .get(name)
+            .context("missing node")?
+            .protocol
+        {
+            Protocol::Socks5(node) => Either::Left(socks::connect(node, &destination).await?),
+            Protocol::Shadowsocks(server) => {
+                Either::Right(crate::ss::connect(server, &destination).await?)
+            }
+        },
+    };
     Ok(Some((stream, route)))
 }

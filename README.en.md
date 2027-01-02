@@ -2,9 +2,9 @@
 
 [简体中文](README.md) · **English**
 
-Lanford is a TCP proxy core written in Rust. It accepts SOCKS5 and HTTP CONNECT requests on the same port. Based on the destination domain, IP range, or port, Lanford can connect directly, reject the request, or route it through a SOCKS5 or Shadowsocks proxy.
+Lanford is a TCP and UDP proxy core written in Rust. It accepts SOCKS5 and HTTP CONNECT requests on the same port. Based on the destination domain, IP range, or port, Lanford can connect directly, reject the request, or route it through a SOCKS5 or Shadowsocks proxy.
 
-Shadowsocks and file providers are available in `0.2.0-dev`. Build from source to try them. The `v0.1.0-alpha.1` archives predate these features.
+SOCKS5 UDP, Shadowsocks, and file providers are available in `0.2.0-dev`. Build from source to try them. The `v0.1.0-alpha.1` archives predate these features.
 
 ## Quick start
 
@@ -49,7 +49,13 @@ To run the [upstream example](examples/upstream.yaml), start a SOCKS5 proxy at `
 
 The first matching rule wins. The last rule must be `MATCH`. On destination IP rules, `no-resolve` prevents that rule from triggering a DNS lookup. It can still match an address obtained earlier. If an upstream fails, Lanford does not fall back to a direct connection.
 
-This development build supports TCP tunnels only. Plain HTTP forwarding, UDP, and TUN are currently unsupported.
+## SOCKS5 UDP
+
+Connect a client that supports `UDP ASSOCIATE` to `mixed-port` or `socks-port`. Keep the TCP control connection open and send datagrams to the address and port returned by the handshake. HTTP CONNECT carries TCP only. SOCKS5 fragmentation, plain HTTP forwarding, and TUN are unsupported.
+
+UDP uses the same rules and groups as TCP. `DIRECT` supports UDP by default. For SOCKS5 and Shadowsocks nodes, set `udp: true` on each capable upstream. See the [SOCKS5 example](examples/upstream.yaml) and [Shadowsocks example](examples/nodes.yaml). Lanford drops datagrams routed to `REJECT` or a node with UDP disabled.
+
+An association supports up to 64 concurrent destinations. Each destination keeps its route until it expires after 60 seconds of inactivity or is closed. The next datagram starts a new routing decision. Closing the TCP control connection releases all flows in the association. The control API reports `metadata.network = udp` and counts payload bytes only.
 
 ## Shadowsocks and file providers
 
@@ -91,7 +97,7 @@ cargo build --release --locked --bin lanford --example loopback
 python benches/compare.py --transport socks5 --rounds 3
 ```
 
-The script compares raw TCP and Lanford on loopback using temporary configurations. Use `--transport http` for HTTP CONNECT or add `--mihomo <path-to-binary>` to include a local reference. Each JSON line contains the run settings or one measurement. The results cover receiver throughput, process CPU time and memory, short connection latency, and failures. If local ports run out, wait for them to become available before repeating the test.
+The script compares raw TCP and Lanford on loopback using temporary configurations. Use `--transport http` for HTTP CONNECT or add `--mihomo <path-to-binary>` to include a local reference. Use `--baseline <earlier-lanford-binary>` for paired runs or `--controller` to include connection metering. Each JSON line contains the run settings or one measurement. The results cover receiver throughput, process CPU time and memory, short connection latency, and failures. If local ports run out, wait for them to become available before repeating the test.
 
 ## License
 

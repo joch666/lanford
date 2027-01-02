@@ -52,6 +52,86 @@ async fn expect(conn: &mut TcpStream, bytes: &[u8]) {
     assert_eq!(buf, bytes);
 }
 
+mod support;
+
+#[tokio::test]
+async fn udp_flows_are_metered_pinned_and_cancellable_individually() {
+    use support::*;
+    let s = Server::start().await;
+    let caps = s.get("/lanford/v1/capabilities").await;
+    assert_eq!(caps.data["networks"], json!(["tcp", "udp"]));
+    assert_eq!(s.get("/proxies/exit").await.data["udp"], false);
+    let base = s.yaml.split_once("proxies:").unwrap().0;
+    let config = |out: &str| json!({"payload":format!("{base}rules: ['MATCH,{out}']")});
+    let active = s.put("/configs", config("DIRECT"), &caps.tag).await;
+    assert_eq!(active.code, 204);
+    assert_eq!(s.get("/proxies/DIRECT").await.data["udp"], true);
+    let (control, relay) = associate(s.proxy, 0).await;
+    let (client, a, b) = (udp().await, udp().await, udp().await);
+    let source = round_trip(&client, relay, &a, b"hello").await;
+    let all = s.get("/connections").await.data;
+    assert_eq!(all["uploadTotal"], 5);
+    assert_eq!(all["downloadTotal"], 5);
+    let first = &all["connections"][0];
+    assert_eq!(first["metadata"]["network"], "udp");
+    assert_eq!(
+        first["metadata"]["sourcePort"],
+        client.local_addr().unwrap().port().to_string()
+    );
+    let id = first["id"].as_str().unwrap();
+    let decision = s
+        .get(&format!("/lanford/v1/connections/{id}/decision"))
+        .await
+        .data;
+    assert_eq!(decision["revision"], 2);
+    assert_eq!(decision["outbound"], "DIRECT");
+    round_trip(&client, relay, &b, b"second").await;
+    assert_eq!(
+        s.put("/configs", config("REJECT"), &active.tag).await.code,
+        204
+    );
+    assert_eq!(round_trip(&client, relay, &a, b"pinned").await, source);
+    assert_eq!(
+        s.request(&format!("DELETE /connections/{id}"), AUTH, Value::Null)
+            .await
+            .code,
+        204
+    );
+    timeout(WAIT, async {
+        while s.get("/connections").await.data["connections"]
+            .as_array()
+            .unwrap()
+            .len()
+            != 1
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client
+        .send_to(&frame(a.local_addr().unwrap(), b"blocked"), relay)
+        .await
+        .unwrap();
+    quiet(&a).await;
+    round_trip(&client, relay, &b, b"ok").await;
+    drop(control);
+    timeout(WAIT, async {
+        loop {
+            let all = s.get("/connections").await.data;
+            if all["connections"] == json!([]) {
+                assert_eq!(all["uploadTotal"], 19);
+                assert_eq!(all["downloadTotal"], 19);
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    s.shutdown().await;
+}
+
 struct Server {
     proxy: SocketAddr,
     api: SocketAddr,

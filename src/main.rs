@@ -31,7 +31,7 @@ enum Action {
         #[arg(long)]
         candidate: Option<PathBuf>,
     },
-    /// Serve loopback TCP proxies until Ctrl+C
+    /// Serve loopback TCP and SOCKS5 UDP proxies until Ctrl+C
     Run,
 }
 

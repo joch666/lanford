@@ -14,11 +14,17 @@ use crate::{Target, target::Host};
 
 static CONTEXT: LazyLock<SharedContext> = LazyLock::new(|| Context::new_shared(ServerType::Local));
 
-fn address(target: &Target) -> Address {
+pub(crate) fn address(target: &Target) -> Address {
     match &target.host {
         Host::Ip(ip) => Address::SocketAddress((*ip, target.port).into()),
         Host::Domain(name) => Address::DomainNameAddress(name.clone(), target.port),
     }
+}
+
+pub(crate) type Datagram = shadowsocks::ProxySocket<shadowsocks::net::UdpSocket>;
+
+pub(crate) async fn datagram(server: &ServerConfig) -> Result<Datagram> {
+    Ok(shadowsocks::ProxySocket::connect(CONTEXT.clone(), server).await?)
 }
 
 pub(crate) fn server(endpoint: Target, cipher: &str, password: String) -> Result<ServerConfig> {
@@ -38,7 +44,7 @@ pub(crate) async fn connect(
 ) -> Result<Box<ProxyClientStream<TcpStream>>> {
     let stream = match server.addr() {
         ServerAddr::SocketAddr(addr) => TcpStream::connect(*addr).await?,
-        ServerAddr::DomainName(name, port) => TcpStream::connect((name.as_str(), *port)).await?,
+        ServerAddr::DomainName(name, port) => crate::dial::hostname(name, *port).await?,
     };
     stream.set_nodelay(true)?;
     let mut stream = Box::new(ProxyClientStream::from_stream(

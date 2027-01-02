@@ -239,6 +239,8 @@ async fn capabilities(State(app): State<App>) -> Response {
             "secret", "log-level", "proxies", "proxy-groups", "proxy-providers", "rules"
         ],
         "outbounds": ["direct", "reject", "socks5", "ss"],
+        "networks": ["tcp", "udp"],
+        "udp_inbounds": ["socks-port", "mixed-port"],
         "ss_ciphers": ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"],
         "proxy_provider_types": ["file"],
         "dropped_logs": app.dropped.load(Relaxed)
@@ -265,19 +267,20 @@ async fn configs(State(app): State<App>) -> Response {
 }
 
 fn describe(cfg: &Config, name: &str) -> Option<Value> {
+    let udp = cfg.udp_enabled(name);
     if let Some(group) = cfg.groups.get(name) {
         return Some(
-            json!({"name":name,"type":"Selector","all":group.proxies,"now":cfg.selected(name),"udp":false}),
+            json!({"name":name,"type":"Selector","all":group.proxies,"now":cfg.selected(name),"udp":udp}),
         );
     }
     let kind = match name {
         "DIRECT" | "REJECT" => name,
-        _ => match cfg.nodes.get(name)? {
-            crate::config::Node::Socks5(_) => "Socks5",
-            crate::config::Node::Shadowsocks(_) => "Shadowsocks",
+        _ => match &cfg.nodes.get(name)?.protocol {
+            crate::config::Protocol::Socks5(_) => "Socks5",
+            crate::config::Protocol::Shadowsocks(_) => "Shadowsocks",
         },
     };
-    Some(json!({"name":name,"type":kind,"udp":false}))
+    Some(json!({"name":name,"type":kind,"udp":udp}))
 }
 
 async fn proxy(State(app): State<App>, Path(name): Path<String>) -> Result<Response> {

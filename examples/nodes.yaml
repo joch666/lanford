@@ -3,5 +3,6 @@ proxies:
     type: ss
     server: 127.0.0.1
     port: 8388
+    udp: true
     cipher: chacha20-ietf-poly1305
     password: replace-this-example-password

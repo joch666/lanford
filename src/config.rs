@@ -82,9 +82,16 @@ struct RawNode {
     username: Option<String>,
     password: Option<String>,
     cipher: Option<String>,
+    #[serde(default)]
+    udp: bool,
 }
 
-pub(crate) enum Node {
+pub(crate) struct Node {
+    pub udp: bool,
+    pub protocol: Protocol,
+}
+
+pub(crate) enum Protocol {
     Socks5(SocksNode),
     Shadowsocks(Box<shadowsocks::ServerConfig>),
 }
@@ -109,7 +116,7 @@ impl RawNode {
                     }
                     _ => anyhow::bail!("supply both username and password (1..255 bytes)"),
                 };
-                Node::Socks5(SocksNode {
+                Protocol::Socks5(SocksNode {
                     endpoint,
                     credentials,
                 })
@@ -121,11 +128,17 @@ impl RawNode {
                     .password
                     .filter(|p| !p.is_empty())
                     .context("missing ss password")?;
-                Node::Shadowsocks(Box::new(crate::ss::server(endpoint, &cipher, password)?))
+                Protocol::Shadowsocks(Box::new(crate::ss::server(endpoint, &cipher, password)?))
             }
             _ => anyhow::bail!("expected socks5 or ss"),
         };
-        Ok((self.name, node))
+        Ok((
+            self.name,
+            Node {
+                udp: self.udp,
+                protocol: node,
+            },
+        ))
     }
 }
 
@@ -358,6 +371,11 @@ impl Config {
                 .or(group.default_selected.as_ref())
                 .unwrap_or(&group.proxies[0]),
         )
+    }
+
+    pub(crate) fn udp_enabled(&self, name: &str) -> bool {
+        let outbound = self.selections.get(name).map_or(name, String::as_str);
+        outbound == "DIRECT" || self.nodes.get(outbound).is_some_and(|node| node.udp)
     }
 
     pub(crate) fn select(&mut self, name: &str, member: &str) -> Result<()> {

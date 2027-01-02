@@ -2,9 +2,9 @@
 
 **简体中文** · [English](README.en.md)
 
-Lanford 是用 Rust 编写的 TCP 代理内核。它可以在同一端口接收 SOCKS5 和 HTTP CONNECT 请求，按域名、IP 网段或目标端口选择直连、拒绝、SOCKS5 或 Shadowsocks 上游。
+Lanford 是用 Rust 编写的 TCP 和 UDP 代理内核。它可以在同一端口接收 SOCKS5 和 HTTP CONNECT 请求，按域名、IP 网段或目标端口选择直连、拒绝、SOCKS5 或 Shadowsocks 上游。
 
-Shadowsocks 和文件节点列表从 `0.2.0-dev` 开始支持。使用这些功能请从源码构建，`v0.1.0-alpha.1` 发布包尚未包含它们。
+SOCKS5 UDP、Shadowsocks 和文件节点列表从 `0.2.0-dev` 开始支持。使用这些功能请从源码构建，`v0.1.0-alpha.1` 发布包尚未包含它们。
 
 ## 快速开始
 
@@ -47,7 +47,13 @@ cargo run --locked -- preview -c examples/config.yaml api.example.org:443 --cand
 
 按配置顺序匹配，最后一条必须是 `MATCH`。目标 IP 规则支持 `no-resolve`。上游连接失败时不会自动直连。
 
-当前开发版仅支持 TCP 隧道，暂不支持普通 HTTP 转发、UDP 或 TUN。
+## SOCKS5 UDP
+
+使用支持 `UDP ASSOCIATE` 的客户端连接 `mixed-port` 或 `socks-port`，保持 TCP 控制连接打开，并将数据报发到握手返回的地址和端口。HTTP CONNECT 只传输 TCP。暂不支持 SOCKS5 分片、普通 HTTP 转发或 TUN。
+
+UDP 与 TCP 共用规则和策略组。`DIRECT` 默认可用，SOCKS5 和 Shadowsocks 节点需在节点配置中显式添加 `udp: true`，并确保上游支持 UDP。参见 [SOCKS5 示例](examples/upstream.yaml) 和 [Shadowsocks 示例](examples/nodes.yaml)。命中 `REJECT` 或未启用 UDP 的节点时，内核丢弃数据报。
+
+每个客户端关联最多同时访问 64 个目标。每个目标单独分流，空闲 60 秒后回收，下次发包时重新匹配规则。关闭 TCP 控制连接会回收该关联下的所有目标。控制接口以 `metadata.network = udp` 标识这些流，流量统计只计有效载荷。
 
 ## Shadowsocks 和节点列表
 
@@ -87,7 +93,7 @@ cargo build --release --locked --bin lanford --example loopback
 python benches/compare.py --transport socks5 --rounds 3
 ```
 
-脚本会对比裸 TCP 和 Lanford 的回环性能。可用 `--transport http` 测试 HTTP CONNECT，或用 `--mihomo <可执行文件路径>` 加入本地对照。脚本仅使用临时配置。每行 JSON 记录一组参数或一次测量，包含接收端吞吐、进程 CPU 和内存、短连接延迟或失败数。出现端口不足时请等端口释放后重测。
+脚本会对比裸 TCP 和 Lanford 的回环性能。可用 `--transport http` 测试 HTTP CONNECT，或用 `--mihomo <可执行文件路径>` 加入本地对照。可用 `--baseline <旧版 Lanford 路径>` 对照两个版本，加 `--controller` 测试启用连接统计时的性能。脚本仅使用临时配置。每行 JSON 记录一组参数或一次测量，包含接收端吞吐、进程 CPU 和内存、短连接延迟或失败数。出现端口不足时请等端口释放后重测。
 
 ## 许可证
 

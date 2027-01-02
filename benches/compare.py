@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import secrets
 import socket
 import statistics
 import subprocess
@@ -41,7 +42,7 @@ def running(command, **options):
 
 
 @contextlib.contextmanager
-def proxy(name, executable):
+def proxy(name, executable, controller):
     if name == "raw":
         yield None, None
         return
@@ -58,11 +59,17 @@ def proxy(name, executable):
             else:
                 raise RuntimeError("no available loopback listener port")
             port = reservation.getsockname()[1]
+            control = ""
+            if controller:
+                with socket.socket() as api:
+                    api.bind((HOST, 0))
+                    control = (f"external-controller: {HOST}:{api.getsockname()[1]}\n"
+                               f'secret: "{secrets.token_hex(24)}"\n')
         config.write_text(
             f"mixed-port: {port}\nallow-lan: false\nmode: rule\nlog-level: silent\n"
-            "rules:\n  - MATCH,DIRECT\n", encoding="utf-8"
+            f"{control}rules:\n  - MATCH,DIRECT\n", encoding="utf-8"
         )
-        args = ["run", "-c", config] if name == "lanford" else ["-d", folder, "-f", config]
+        args = ["-d", folder, "-f", config] if name == "mihomo" else ["run", "-c", config]
         with running([executable, *args], cwd=folder, stdout=sys.stderr) as child:
             deadline = time.monotonic() + 10
             while child.poll() is None and time.monotonic() < deadline:
@@ -84,7 +91,7 @@ def cpu(proc):
 
 
 def sample(args, mode, name, binary):
-    with proxy(name, binary) as (proc, port):
+    with proxy(name, binary, args.controller) as (proc, port):
         command = [LOAD, mode, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
                    "--connections", str(args.connections), "--rate", str(args.rate)]
         if proc:
@@ -124,6 +131,9 @@ def sample(args, mode, name, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lanford", type=Path, default=LANFORD, help="local Lanford binary")
+    parser.add_argument("--baseline", type=Path, help="earlier Lanford binary for paired measurements")
+    parser.add_argument("--controller", action="store_true", help="enable local connection metering")
+    parser.add_argument("--skip-raw", action="store_true", help="skip the raw TCP run")
     parser.add_argument("--mihomo", type=Path, help="optional path to a local reference binary")
     parser.add_argument("--transport", choices=["socks5", "http"], default="socks5")
     parser.add_argument("--mode", nargs="+", choices=["upload", "download", "short", "idle"],
@@ -136,7 +146,10 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    binaries = {"raw": None, "lanford": args.lanford.resolve()}
+    binaries = {} if args.skip_raw else {"raw": None}
+    if args.baseline:
+        binaries["baseline"] = args.baseline.resolve()
+    binaries["lanford"] = args.lanford.resolve()
     if args.mihomo:
         binaries["mihomo"] = args.mihomo.resolve()
     hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest()

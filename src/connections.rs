@@ -65,6 +65,7 @@ pub(crate) struct Connection {
     start: SystemTime,
     source: SocketAddr,
     target: Target,
+    network: &'static str,
     inbound: &'static str,
     route: Route,
     upload: AtomicU64,
@@ -73,6 +74,11 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub fn record_datagram(&self, upload: bool, bytes: usize) {
+        let counter = if upload { &self.upload } else { &self.download };
+        counter.fetch_add(bytes as u64, Relaxed);
+    }
+
     pub fn decision(&self) -> Value {
         let r = &self.route;
         json!({
@@ -92,7 +98,7 @@ impl Connection {
             "id":self.id, "start":DateTime::<Utc>::from(self.start).to_rfc3339_opts(SecondsFormat::Millis,true),
             "upload":self.upload.load(Relaxed), "download":self.download.load(Relaxed),
             "metadata":{
-                "network":"tcp","type":self.inbound,"host":host,
+                "network":self.network,"type":self.inbound,"host":host,
                 "sourceIP":self.source.ip(),"sourcePort":self.source.port().to_string(),
                 "destinationIP":self.route.destination.map(|ip|ip.to_string()).unwrap_or_default(),
                 "destinationPort":self.target.port.to_string(),
@@ -119,6 +125,7 @@ impl Registry {
         source: SocketAddr,
         target: Target,
         inbound: &'static str,
+        network: &'static str,
     ) -> Registration<'_> {
         let conn = Arc::new(Connection {
             id: Uuid::new_v4().to_string(),
@@ -126,6 +133,7 @@ impl Registry {
             source,
             target,
             inbound,
+            network,
             route,
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
@@ -194,7 +202,7 @@ impl Drop for Registration<'_> {
 // Wrap only the established upstream stream. Neither handshake contributes traffic.
 pub(crate) struct Metered<'a, S> {
     pub stream: S,
-    pub conn: &'a Connection,
+    pub conn: Option<&'a Connection>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Metered<'_, S> {
@@ -206,8 +214,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Metered<'_, S> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
         let n = buf.filled().len() - before;
-        if n != 0 {
-            self.conn.download.fetch_add(n as u64, Relaxed);
+        if n != 0
+            && let Some(conn) = self.conn
+        {
+            conn.download.fetch_add(n as u64, Relaxed);
         }
         result
     }
@@ -220,8 +230,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<'_, S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result {
-            self.conn.upload.fetch_add(n as u64, Relaxed);
+        if let Poll::Ready(Ok(n)) = result
+            && let Some(conn) = self.conn
+        {
+            conn.upload.fetch_add(n as u64, Relaxed);
         }
         result
     }

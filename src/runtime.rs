@@ -11,6 +11,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct Runtime {
     pub active: ArcSwap<Snapshot>,
     pub connections: Registry,
+    pub udp: crate::udp::Limits,
     pub logs: broadcast::Sender<(Level, &'static str)>,
 }
 
@@ -19,6 +20,7 @@ impl Runtime {
         Self {
             active: ArcSwap::from_pointee(Snapshot { number: 1, config }),
             connections: Registry::default(),
+            udp: crate::udp::Limits::default(),
             logs: broadcast::channel(256).0,
         }
     }
