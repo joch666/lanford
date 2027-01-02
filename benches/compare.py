@@ -94,6 +94,10 @@ def sample(args, mode, name, binary):
     with proxy(name, binary, args.controller) as (proc, port):
         command = [LOAD, mode, "--seconds", str(args.seconds), "--warmup", str(args.warmup),
                    "--connections", str(args.connections), "--rate", str(args.rate)]
+        if mode == "udp":
+            command.extend(["--udp-senders", str(args.udp_senders)])
+        if args.blocking_connect:
+            command.append("--blocking-connect")
         if proc:
             command.extend(["--transport", args.transport, "--port", str(port)])
             if mode == "idle":
@@ -132,6 +136,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lanford", type=Path, default=LANFORD, help="local Lanford binary")
     parser.add_argument("--baseline", type=Path, help="earlier Lanford binary for paired measurements")
+    parser.add_argument("--udp-senders", type=int, choices=range(1, 5), default=1,
+                        help="distribute UDP traffic across this many sender threads")
+    parser.add_argument("--blocking-connect", action="store_true",
+                        help="use a blocking client dial for short TCP runs only")
     parser.add_argument("--controller", action="store_true", help="enable local connection metering")
     parser.add_argument("--skip-raw", action="store_true", help="skip the direct socket run")
     parser.add_argument("--mihomo", type=Path, help="optional path to a local reference binary")
@@ -144,6 +152,10 @@ def main():
     parser.add_argument("--warmup", type=int, default=1, help="bulk transfer warmup in seconds")
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
+    if args.blocking_connect and args.mode != ["short"]:
+        parser.error("--blocking-connect requires --mode short")
+    if "udp" in args.mode and args.connections % args.udp_senders:
+        parser.error("connections must be divisible by --udp-senders")
     if "udp" in args.mode and args.transport != "socks5":
         parser.error("UDP requires SOCKS5")
     if args.rounds < 1:

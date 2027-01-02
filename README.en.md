@@ -107,6 +107,12 @@ python benches/compare.py --mode udp --connections 512 --rate 20000 --seconds 3 
 
 Each proxied client completes a SOCKS5 UDP handshake and a warmup echo. The aggregate target is 20,000 datagrams per second with a 512-byte payload. The receiver checks the destination, sequence number and contents. `unsent` counts packets the generator could not send. `lost` counts sent packets with no reply by the receive deadline. `rtt_p99_us` measures from the send call to receipt. `p99_us` also includes dispatch delay. `rss_at_start` reports proxy resident memory in bytes after warmup.
 
+For a second UDP sender, add `--udp-senders 2`. The aggregate rate stays fixed. Choose a connection count divisible by the number of senders (1–4). Compare the same sender count across all programs and check `unsent` before interpreting loss.
+
+On Windows, `Proxy::run` assigns each session to one of up to six independent I/O workers. Both ends of a TCP tunnel and all destinations of a SOCKS5 UDP association stay on the same worker. `Proxy::serve` keeps using the embedding application's runtime.
+
+For short TCP runs, `p99_us` covers the full interval from scheduled start to echo reply. `post_connect_p99_us` measures from the client's completed TCP connect through proxy negotiation and echo. Repeat `--mode short` with `--blocking-connect` to change only how the load generator connects. Compare results using the same client mode.
+
 ## License
 
 [MIT](LICENSE)

@@ -54,8 +54,10 @@ jobs:
             | tail -1 | python3 -c 'import json,sys; assert json.load(sys.stdin)["ok"] == 25'
       - name: Check UDP loopback accounting
         run: |
-          cargo +stable run --locked --example loopback -- udp --connections 8 --rate 80 --seconds 1 \
-            | tail -1 | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] == 80 and r["responding"] == 8 and not (r["invalid"] or r["duplicates"])'
+          for senders in 1 2; do
+            cargo +stable run --locked --example loopback -- udp --connections 8 --rate 81 --seconds 1 --udp-senders "$senders" \
+              | tail -1 | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["sent"] == r["ok"] == 81 and r["responding"] == 8 and not (r["invalid"] or r["duplicates"])'
+          done
       - name: Build and package
         if: github.event_name != 'pull_request'
         env:

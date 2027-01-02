@@ -50,18 +50,34 @@ struct Run {
     warmup: u32,
     #[arg(long, default_value = "1000", value_parser = clap::value_parser!(u32).range(1..=100000))]
     rate: u32,
+    /// Interleaved senders sharing one fixed aggregate UDP packet rate.
+    #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=4))]
+    udp_senders: u32,
+    /// Use a blocking worker for the load generator's first TCP connect.
+    #[arg(long)]
+    blocking_connect: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Path {
     target: u16,
     via: Option<(Transport, u16)>,
+    blocking_connect: bool,
 }
 
 impl Path {
     async fn dial(self) -> Result<(TcpStream, Instant)> {
         let port = self.via.map_or(self.target, |(_, port)| port);
-        let mut stream = TcpStream::connect((LOCAL, port)).await?;
+        let mut stream = if self.blocking_connect {
+            let socket = tokio::task::spawn_blocking(move || {
+                std::net::TcpStream::connect_timeout(&(LOCAL, port).into(), LIMIT)
+            })
+            .await??;
+            socket.set_nonblocking(true)?;
+            TcpStream::from_std(socket)?
+        } else {
+            TcpStream::connect((LOCAL, port)).await?
+        };
         let connected = Instant::now();
         stream.set_nodelay(true)?;
         match self.via {
@@ -145,7 +161,7 @@ fn micros(elapsed: Duration) -> u32 {
 async fn short(path: Path, run: &Run) -> Result<Value> {
     let count = run.seconds * run.rate;
     let mut pending = JoinSet::new();
-    let mut times = [const { Vec::new() }; 5];
+    let mut times = [const { Vec::new() }; 6];
     let mut first_error = None;
     let mut port_errors = 0;
     let mut timeouts = 0;
@@ -168,6 +184,7 @@ async fn short(path: Path, run: &Run) -> Result<Value> {
                     micros(connected - dispatched),
                     micros(negotiated - connected),
                     micros(done - negotiated),
+                    micros(done - connected),
                 ])
             })
             .await
@@ -197,14 +214,14 @@ async fn short(path: Path, run: &Run) -> Result<Value> {
     for series in &mut times {
         series.sort_unstable();
     }
-    let [total, dispatch, connect, handshake, echo] = times;
+    let [total, dispatch, connect, handshake, echo, post_connect] = times;
     Ok(json!({
         "scheduled":count, "ok":total.len(), "failed":count as usize-total.len(),
         "timeouts":timeouts, "port_errors":port_errors, "first_error":first_error,
         "p50_us":percentile(&total,50), "p95_us":percentile(&total,95),
         "p99_us":percentile(&total,99), "dispatch_p99_us":percentile(&dispatch,99),
         "connect_p99_us":percentile(&connect,99), "handshake_p99_us":percentile(&handshake,99),
-        "echo_p99_us":percentile(&echo,99)
+        "echo_p99_us":percentile(&echo,99), "post_connect_p99_us":percentile(&post_connect,99)
     }))
 }
 
@@ -287,6 +304,10 @@ async fn sustained(path: Path, listener: TcpListener, run: &Run) -> Result<Value
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {
     let run = Run::parse();
+    ensure!(
+        !run.blocking_connect || run.mode == Mode::Short,
+        "--blocking-connect is only valid for short runs"
+    );
     if run.mode == Mode::Udp {
         println!("{}", udp::run(&run).await?);
         return Ok(());
@@ -296,6 +317,7 @@ async fn main() -> Result<()> {
     let path = Path {
         target: listener.local_addr()?.port(),
         via: run.transport.zip(run.port),
+        blocking_connect: run.blocking_connect,
     };
     let result = if run.mode == Mode::Short {
         println!("ready");

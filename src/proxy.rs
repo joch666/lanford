@@ -8,6 +8,9 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_util::either::Either;
 
+#[cfg(windows)]
+mod windows;
+
 use crate::{
     Config, Decision, Inbound, Target,
     config::{Level, Protocol},
@@ -26,6 +29,8 @@ const DRAIN: Duration = Duration::from_secs(5);
 pub struct Proxy {
     runtime: Arc<Runtime>,
     capacity: Arc<Semaphore>,
+    #[cfg(windows)]
+    workers: Option<Arc<windows::Workers>>,
 }
 
 impl Proxy {
@@ -33,6 +38,8 @@ impl Proxy {
         Self {
             runtime: Arc::new(Runtime::new(config)),
             capacity: Arc::new(Semaphore::new(16384)),
+            #[cfg(windows)]
+            workers: None,
         }
     }
 
@@ -68,10 +75,17 @@ impl Proxy {
                 shutdown.subscribe(),
             ));
         }
+        #[cfg(windows)]
+        let runner = Self {
+            workers: Some(Arc::new(windows::Workers::new()?)),
+            ..self
+        };
+        #[cfg(not(windows))]
+        let runner = self;
         for (kind, listener) in listeners {
             eprintln!("Listening on {} ({kind:?})", listener.local_addr()?);
             let mut signal = shutdown.subscribe();
-            let proxy = self.clone();
+            let proxy = runner.clone();
             tasks.spawn(async move {
                 proxy
                     .serve(listener, kind, async move {
@@ -124,17 +138,7 @@ impl Proxy {
                             continue;
                         }
                     };
-                    let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let runtime = self.runtime.clone();
-                    sessions.spawn(async move {
-                        let _permit = permit;
-                        // Client and upstream failures are isolated to their session.
-                        if session(client, kind, &runtime).await.is_err() {
-                            runtime.log(Level::Warning, "session failed");
-                        }
-                    });
+                    self.dispatch(&mut sessions, kind, client);
                 }
             }
         }
@@ -145,6 +149,32 @@ impl Proxy {
         .await;
         sessions.shutdown().await;
         Ok(())
+    }
+
+    fn dispatch(&self, sessions: &mut JoinSet<()>, kind: Inbound, client: TcpStream) {
+        let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        let run = move |client| async move {
+            let _permit = permit;
+            if session(client, kind, &runtime).await.is_err() {
+                runtime.log(Level::Warning, "session failed");
+            }
+        };
+        #[cfg(windows)]
+        if let Some(workers) = &self.workers {
+            match workers.attach(client) {
+                Ok((socket, handle)) => {
+                    sessions.spawn_on(run(socket), handle);
+                }
+                Err(_) => self
+                    .runtime
+                    .log(Level::Warning, "could not assign client socket"),
+            }
+            return;
+        }
+        sessions.spawn(run(client));
     }
 }
 

@@ -284,6 +284,49 @@ rules:
     }
 }
 
+#[tokio::test]
+async fn listeners_drain_tcp_and_udp_sessions_together() {
+    use support::*;
+    let s = Server::start().await;
+    let tag = s.get("/configs").await.tag;
+    let rules = s.yaml.replace(
+        "MATCH,outer",
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n  - MATCH,outer",
+    );
+    assert_eq!(
+        s.put("/configs", json!({"payload":rules}), &tag).await.code,
+        204
+    );
+    let dest = udp().await;
+    let mut sessions = Vec::new();
+    for id in 0..8u8 {
+        let stream = s.tunnel(b'A').await;
+        let (control, relay) = associate(s.proxy, 0).await;
+        let client = udp().await;
+        round_trip(&client, relay, &dest, &[id]).await;
+        sessions.push((stream, control, relay, client));
+    }
+    let entries = s.get("/connections").await.data;
+    assert_eq!(entries["connections"].as_array().unwrap().len(), 16);
+    s.stop.send(()).unwrap();
+    timeout(WAIT, async {
+        while TcpStream::connect(s.proxy).await.is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // New connections are refused. Both kinds of existing sessions must
+    // still be able to exchange data until their clients close.
+    for (i, (mut stream, _control, relay, client)) in sessions.into_iter().enumerate() {
+        let data = [i as u8; 128];
+        stream.write_all(&data).await.unwrap();
+        expect(&mut stream, &data).await;
+        round_trip(&client, relay, &dest, &data).await;
+    }
+    timeout(WAIT, s.task).await.unwrap().unwrap().unwrap();
+}
+
 #[test]
 fn configuration_requires_a_private_controller_and_secret() {
     for invalid in [

@@ -103,6 +103,12 @@ python benches/compare.py --mode udp --connections 512 --rate 20000 --seconds 3 
 
 每个客户端先完成 SOCKS5 UDP 握手和一次回显。所有客户端合计每秒计划发送 20,000 个 512 字节数据报，接收端核对目标、序号和内容。`unsent` 表示压测端没能发出的包，`lost` 表示已发出但在收包截止前未收到的包。`rtt_p99_us` 从调用发送到收到回包计时，`p99_us` 还包含发包调度等待。`rss_at_start` 为预热后代理进程的常驻内存，单位为字节。
 
+可加 `--udp-senders 2` 让两个线程分担发包，总速率保持不变。发包线程数可选 1 至 4，连接数须能被线程数整除。对比时使用相同线程数，先检查 `unsent`，再解读丢包。
+
+Windows 下，`Proxy::run` 按可用逻辑处理器数量分配最多 6 个独立 I/O 工作线程。同一 TCP 隧道的两端、同一 SOCKS5 UDP 关联下的各个目标分别由所属线程处理。嵌入方直接调用 `Proxy::serve` 时沿用自己的运行时。
+
+短连接测试的 `p99_us` 从计划发起时刻计到收到回显。`post_connect_p99_us` 从客户端 TCP 建连完成开始计时，包含代理协商和回显。使用 `--mode short --blocking-connect` 可以单独切换压测客户端的拨号方式。比较不同内核时，请使用相同的客户端模式。
+
 ## 许可证
 
 [MIT](LICENSE)

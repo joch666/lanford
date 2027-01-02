@@ -1,5 +1,5 @@
 //! Fixed-rate, open-loop UDP. Each client owns an independent association.
-//! Schedule on the main thread and receive concurrently on the I/O workers.
+//! Schedule outside the I/O workers and receive concurrently on them.
 use super::{LIMIT, LOCAL, Run, Transport, micros, percentile};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -124,6 +124,47 @@ async fn echo(socket: UdpSocket) -> std::io::Result<()> {
     }
 }
 
+async fn send(
+    run: &Run,
+    clients: &[Arc<Client>],
+    start: Instant,
+    send_limit: Instant,
+    lane: u32,
+) -> Result<Vec<u32>> {
+    let total = run.seconds * run.rate;
+    let count = run.connections;
+    let mut packet = [0x5a; HEADER + BODY];
+    let mut sent_at = Vec::with_capacity((total / run.udp_senders) as usize);
+    for seq in (lane..total).step_by(run.udp_senders as usize) {
+        let due = start + offset(seq, run.rate);
+        if let Some(delay) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(delay);
+        }
+        let c = &clients[(seq % count) as usize];
+        let h = c.header.len();
+        packet[..h].copy_from_slice(&c.header);
+        packet[h..h + 4].copy_from_slice(&seq.to_be_bytes());
+        let now = Instant::now();
+        if now >= send_limit {
+            break;
+        }
+        let frame = &packet[..h + BODY];
+        let len = match c.socket.try_send(frame) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let Ok(result) = timeout_at(send_limit, c.socket.send(frame)).await else {
+                    break;
+                };
+                result?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        ensure!(len == frame.len(), "partial UDP send");
+        sent_at.push(micros(now.saturating_duration_since(start)));
+    }
+    Ok(sent_at)
+}
+
 pub(super) async fn run(run: &Run) -> Result<Value> {
     ensure!(
         !matches!(run.transport, Some(Transport::Http)),
@@ -134,6 +175,10 @@ pub(super) async fn run(run: &Run) -> Result<Value> {
     ensure!(
         total >= count && total <= 2_000_000,
         "schedule between one packet per association and 2 million total"
+    );
+    ensure!(
+        count.is_multiple_of(run.udp_senders),
+        "connections must be divisible by --udp-senders"
     );
     let mut targets = Vec::new();
     let mut echoes = JoinSet::new();
@@ -171,40 +216,34 @@ pub(super) async fn run(run: &Run) -> Result<Value> {
         ));
     }
     println!("ready");
-    let mut packet = [0x5a; HEADER + BODY];
-    let mut dispatch = Vec::with_capacity(total as usize);
-    let mut sent_at = Vec::with_capacity(total as usize);
-    let mut sent = 0;
-    for seq in 0..total {
-        let due = start + offset(seq, run.rate);
-        if let Some(delay) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(delay);
-        }
-        let c = &clients[(seq % count) as usize];
-        let h = c.header.len();
-        packet[..h].copy_from_slice(&c.header);
-        packet[h..h + 4].copy_from_slice(&seq.to_be_bytes());
-        let now = Instant::now();
-        if now >= send_limit {
-            break;
-        }
-        dispatch.push(micros(now.saturating_duration_since(due)));
-        sent_at.push(micros(now.saturating_duration_since(start)));
-        let frame = &packet[..h + BODY];
-        let len = match c.socket.try_send(frame) {
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let Ok(result) = timeout_at(send_limit, c.socket.send(frame)).await else {
-                    break;
-                };
-                result?
-            }
-            Err(err) => return Err(err.into()),
-        };
-        ensure!(len == frame.len(), "partial UDP send");
-        sent += 1;
-    }
+    // Each socket has one sender. Interleave the scheduled sequence numbers
+    // so adding a sender changes neither their rate nor their destination.
+    let lanes = if run.udp_senders == 1 {
+        vec![send(run, &clients, start, send_limit, 0).await?]
+    } else {
+        let handle = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..run.udp_senders)
+                .map(|lane| {
+                    let work = send(run, &clients, start, send_limit, lane);
+                    let runtime = &handle;
+                    scope.spawn(move || runtime.block_on(work))
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().expect("UDP sender panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?
+    };
     let elapsed = Instant::now().max(end).duration_since(start).as_secs_f64();
+    let mut dispatch = Vec::with_capacity(total as usize);
+    for (lane, times) in lanes.iter().enumerate() {
+        for (i, &timestamp) in times.iter().enumerate() {
+            let seq = (i * lanes.len() + lane) as u32;
+            dispatch.push(timestamp.saturating_sub(micros(offset(seq, run.rate))));
+        }
+    }
+    let sent = dispatch.len() as u32;
     let mut latency = Vec::new();
     let mut rtt = Vec::new();
     let (mut invalid, mut duplicates, mut active) = (0, 0, 0);
@@ -214,8 +253,11 @@ pub(super) async fn run(run: &Run) -> Result<Value> {
         duplicates += stats.duplicates;
         active += usize::from(!stats.arrivals.is_empty());
         for (seq, arrival) in stats.arrivals {
-            ensure!(seq < sent, "received an unsent sequence number");
-            rtt.push(arrival.saturating_sub(sent_at[seq as usize]));
+            let id = seq as usize;
+            let timestamp = lanes[id % lanes.len()]
+                .get(id / lanes.len())
+                .context("received an unsent sequence number")?;
+            rtt.push(arrival.saturating_sub(*timestamp));
             latency.push(arrival.saturating_sub(micros(offset(seq, run.rate))));
         }
     }
@@ -228,7 +270,7 @@ pub(super) async fn run(run: &Run) -> Result<Value> {
     rtt.sort_unstable();
     let ok = latency.len() as u32;
     Ok(json!({
-        "associations": count, "responding": active, "payload": BODY,
+        "senders": lanes.len(), "associations": count, "responding": active, "payload": BODY,
         "scheduled": total, "sent": sent, "ok": ok, "failed": total - ok,
         "unsent": total - sent, "lost": sent - ok,
         "duplicates": duplicates, "invalid": invalid,

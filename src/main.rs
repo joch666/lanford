@@ -57,6 +57,11 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Action::Run => {
+            #[cfg(windows)]
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            #[cfg(not(windows))]
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(Proxy::new(config).run(shutdown()))?;
         }
