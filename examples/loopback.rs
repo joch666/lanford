@@ -11,6 +11,9 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
+#[path = "loopback/udp.rs"]
+mod udp;
+
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const LIMIT: Duration = Duration::from_secs(5);
 const BLOCK: &[u8] = &[0x5a; 65536];
@@ -21,6 +24,7 @@ enum Mode {
     Download,
     Short,
     Idle,
+    Udp,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -44,7 +48,7 @@ struct Run {
     seconds: u32,
     #[arg(long, default_value = "2", value_parser = clap::value_parser!(u32).range(0..=120))]
     warmup: u32,
-    #[arg(long, default_value = "1000", value_parser = clap::value_parser!(u32).range(1..=10000))]
+    #[arg(long, default_value = "1000", value_parser = clap::value_parser!(u32).range(1..=100000))]
     rate: u32,
 }
 
@@ -283,6 +287,11 @@ async fn sustained(path: Path, listener: TcpListener, run: &Run) -> Result<Value
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {
     let run = Run::parse();
+    if run.mode == Mode::Udp {
+        println!("{}", udp::run(&run).await?);
+        return Ok(());
+    }
+    ensure!(run.rate <= 10000, "TCP rate must be <= 10000");
     let listener = TcpListener::bind((LOCAL, 0)).await?;
     let path = Path {
         target: listener.local_addr()?.port(),

@@ -2,16 +2,17 @@
 //! independent, connected upstream socket and one ordered, bounded queue.
 use std::{
     collections::HashMap,
-    future::pending,
+    future::{pending, poll_fn},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    task::{Context as TaskContext, Poll, ready},
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use shadowsocks::relay::socks5::Address;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
@@ -20,6 +21,7 @@ use tokio::{
 
 use crate::{
     Target,
+    buffer::Buffer,
     config::{Level, Protocol},
     connections::{Connection, Route},
     proxy::{self, Plan},
@@ -33,6 +35,23 @@ const MAX_DESTINATIONS: usize = 64;
 const MAX_PACKET: usize = 65535;
 const HEADROOM: usize = 262;
 const MAX_V4: usize = 65507;
+
+async fn incoming(socket: &UdpSocket) -> std::io::Result<(Buffer, usize, SocketAddr)> {
+    poll_fn(|cx| {
+        let mut buf = Buffer::take();
+        let mut read = ReadBuf::new(&mut buf.0[..MAX_PACKET]);
+        let from = ready!(socket.poll_recv_from(cx, &mut read))?;
+        let n = read.filled().len();
+        Poll::Ready(Ok((buf, n, from)))
+    })
+    .await
+}
+
+struct Reply {
+    buf: Buffer,
+    frame: std::ops::Range<usize>,
+    payload: usize,
+}
 
 pub(crate) struct Limits {
     associations: Semaphore,
@@ -132,9 +151,8 @@ pub(crate) async fn associate(
     let mut port = requested.port();
     let mut channels: HashMap<Target, mpsc::Sender<Packet>> = HashMap::new();
     let mut tasks = JoinSet::new();
-    let mut buf = vec![0; MAX_PACKET];
     loop {
-        let (n, from) = tokio::select! {
+        let (buf, n, from) = tokio::select! {
             biased;
             _ = control.read_u8() => break,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
@@ -144,12 +162,12 @@ pub(crate) async fn associate(
                 }
                 continue;
             }
-            incoming = socket.recv_from(&mut buf) => incoming?,
+            packet = incoming(&socket) => packet?,
         };
         if from.ip().to_canonical() != peer || (port != 0 && from.port() != port) {
             continue;
         }
-        let Some((target, data)) = decode(&buf[..n]) else {
+        let Some((target, data)) = decode(&buf.0[..n]) else {
             continue;
         };
         port = from.port();
@@ -283,24 +301,41 @@ impl Transport {
     }
 
     // Keep headroom for a SOCKS address so the received payload need not move.
-    async fn recv<'a>(&self, buf: &'a mut [u8]) -> Result<Option<(&'a [u8], usize)>> {
+    fn poll_reply(&self, cx: &mut TaskContext<'_>) -> Poll<Result<Option<Reply>>> {
+        let mut buf = Buffer::take();
         let source;
         let (n, address) = match self {
-            Self::Direct(socket, peer) => (socket.recv(&mut buf[HEADROOM..]).await?, peer),
+            Self::Direct(socket, peer) => {
+                let mut read = ReadBuf::new(&mut buf.0[HEADROOM..]);
+                ready!(socket.poll_recv(cx, &mut read))?;
+                (read.filled().len(), peer)
+            }
             Self::Socks(socket, _) => {
-                let n = socket.recv(&mut buf[..MAX_PACKET]).await?;
-                return Ok(decode(&buf[..n]).map(|(_, data)| (&buf[..n], data.len())));
+                let mut read = ReadBuf::new(&mut buf.0[..MAX_PACKET]);
+                ready!(socket.poll_recv(cx, &mut read))?;
+                let n = read.filled().len();
+                let payload = decode(read.filled()).map(|(_, data)| data.len());
+                return Poll::Ready(Ok(payload.map(|payload| Reply {
+                    buf,
+                    frame: 0..n,
+                    payload,
+                })));
             }
             Self::Shadowsocks(socket, _) => {
-                let (n, from, _) = socket.recv(&mut buf[HEADROOM..]).await?;
+                let mut read = ReadBuf::new(&mut buf.0[HEADROOM..]);
+                let (n, from, _) = ready!(socket.poll_recv(cx, &mut read))?;
                 source = from;
                 (n, &source)
             }
         };
         let start = HEADROOM - 3 - address.serialized_len();
-        buf[start..start + 3].fill(0);
-        address.write_to_buf(&mut &mut buf[start + 3..HEADROOM]);
-        Ok(Some((&buf[start..HEADROOM + n], n)))
+        buf.0[start..start + 3].fill(0);
+        address.write_to_buf(&mut &mut buf.0[start + 3..HEADROOM]);
+        Poll::Ready(Ok(Some(Reply {
+            buf,
+            frame: start..HEADROOM + n,
+            payload: n,
+        })))
     }
 }
 
@@ -356,7 +391,6 @@ async fn forward(
     conn: Option<&Connection>,
     lifetime: Duration,
 ) -> Result<()> {
-    let mut buf = vec![0; HEADROOM + MAX_PACKET];
     let idle = sleep_until(Instant::now() + lifetime);
     tokio::pin!(idle);
     loop {
@@ -367,8 +401,9 @@ async fn forward(
                 timeout(OPEN, transport.send(&packet.body)).await??;
                 if let Some(conn) = conn { conn.record_datagram(true, packet.body.len()); }
             }
-            response = transport.recv(&mut buf) => {
-                let Some((frame, n)) = response? else { continue };
+            response = poll_fn(|cx| transport.poll_reply(cx)) => {
+                let Some(Reply{buf,frame,payload:n}) = response? else { continue };
+                let frame=&buf.0[frame];
                 if frame.len() > MAX_V4 { continue; }
                 timeout(OPEN, client.send_to(frame, from)).await??;
                 if let Some(conn) = conn { conn.record_datagram(false, n); }

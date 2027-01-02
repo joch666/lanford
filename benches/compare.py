@@ -1,4 +1,4 @@
-"""Run the release binaries against local TCP sockets. Requires Python 3.10+ and psutil."""
+"""Run the release binaries against local TCP and UDP sockets. Requires Python 3.10+ and psutil."""
 
 import argparse
 import contextlib
@@ -133,17 +133,19 @@ def main():
     parser.add_argument("--lanford", type=Path, default=LANFORD, help="local Lanford binary")
     parser.add_argument("--baseline", type=Path, help="earlier Lanford binary for paired measurements")
     parser.add_argument("--controller", action="store_true", help="enable local connection metering")
-    parser.add_argument("--skip-raw", action="store_true", help="skip the raw TCP run")
+    parser.add_argument("--skip-raw", action="store_true", help="skip the direct socket run")
     parser.add_argument("--mihomo", type=Path, help="optional path to a local reference binary")
     parser.add_argument("--transport", choices=["socks5", "http"], default="socks5")
-    parser.add_argument("--mode", nargs="+", choices=["upload", "download", "short", "idle"],
+    parser.add_argument("--mode", nargs="+", choices=["upload", "download", "short", "idle", "udp"],
                         default=["upload", "download", "short", "idle"])
     parser.add_argument("--connections", type=int, default=32)
-    parser.add_argument("--rate", type=int, default=1000, help="short connections per second")
+    parser.add_argument("--rate", type=int, default=1000, help="short connections or UDP datagrams per second")
     parser.add_argument("--seconds", type=int, default=3)
     parser.add_argument("--warmup", type=int, default=1, help="bulk transfer warmup in seconds")
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
+    if "udp" in args.mode and args.transport != "socks5":
+        parser.error("UDP requires SOCKS5")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     binaries = {} if args.skip_raw else {"raw": None}
@@ -164,7 +166,7 @@ def main():
                 row = {"mode": mode, "path": name, "round": number}
                 try:
                     row.update(sample(args, mode, name, binaries[name]))
-                    failed |= bool(row.get("failed"))
+                    failed |= bool(row.get("failed") or row.get("invalid") or row.get("duplicates"))
                 except (OSError, RuntimeError, psutil.Error, subprocess.TimeoutExpired) as exc:
                     row["error"] = str(exc)
                     failed = True

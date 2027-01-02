@@ -1,4 +1,5 @@
 //! Lanford's routing and TCP/UDP forwarding core.
+mod buffer;
 mod config;
 mod connections;
 mod control;

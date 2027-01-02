@@ -24,6 +24,28 @@ async fn proxy(yaml: &str) -> SocketAddr {
     addr
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_associations_keep_payloads_and_endpoints_separate() {
+    let server = proxy("rules: ['MATCH,DIRECT']").await;
+    let mut jobs = tokio::task::JoinSet::new();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(32));
+    for id in 0..32u8 {
+        let barrier = barrier.clone();
+        jobs.spawn(async move {
+            let (_control, relay) = associate(server, 0).await;
+            let (client, dest) = (udp().await, udp().await);
+            timeout(WAIT, barrier.wait()).await.unwrap();
+            for (seq, size) in [512, 1, 4096, 80, 0, 1500].into_iter().enumerate() {
+                let bytes = vec![id * 7 + seq as u8; size];
+                round_trip(&client, relay, &dest, &bytes).await;
+            }
+        });
+    }
+    while let Some(result) = jobs.join_next().await {
+        result.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn direct_reuses_each_flow_and_pins_port_only_after_valid_packet() {
     let server = proxy("rules: ['MATCH,DIRECT']").await;

@@ -19,9 +19,20 @@ LOCAL = "127.0.0.1"
 
 
 def reserve(stack):
-    listener = stack.enter_context(socket.socket())
-    listener.bind((LOCAL, 0))
-    return listener.getsockname()[1]
+    # The reference listener needs the same port free for both protocols.
+    for _ in range(32):
+        with ExitStack() as attempt:
+            tcp = attempt.enter_context(socket.socket())
+            udp = attempt.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+            tcp.bind((LOCAL, 0))
+            port = tcp.getsockname()[1]
+            try:
+                udp.bind((LOCAL, port))
+            except OSError:
+                continue
+            stack.enter_context(attempt.pop_all())
+            return port
+    raise RuntimeError("no common loopback TCP and UDP port available")
 
 
 def launch(stack, command, port):

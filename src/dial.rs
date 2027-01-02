@@ -12,9 +12,34 @@ const FAMILY_DELAY: Duration = Duration::from_millis(250);
 pub(crate) async fn tcp(target: &Target) -> io::Result<TcpStream> {
     match &target.host {
         // Also covers addresses pinned by IP routing rules. Do not re-resolve them.
-        Host::Ip(ip) => TcpStream::connect(SocketAddr::new(*ip, target.port)).await,
+        Host::Ip(ip) => address(SocketAddr::new(*ip, target.port)).await,
         Host::Domain(name) => hostname(name, target.port).await,
     }
+}
+
+pub(crate) async fn address(addr: SocketAddr) -> io::Result<TcpStream> {
+    // On Windows the long tail of loopback connect readiness can dominate
+    // a short SOCKS handshake. Bound the blocking work even if the caller
+    // cancels its dial. Saturated callers stay on the normal async path.
+    #[cfg(windows)]
+    if addr.ip().is_loopback() {
+        static LOCAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+        if let Ok(permit) = LOCAL.try_acquire() {
+            let deadline = std::time::Instant::now() + crate::proxy::DIAL;
+            let stream = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .ok_or(io::ErrorKind::TimedOut)?;
+                let socket = std::net::TcpStream::connect_timeout(&addr, remaining)?;
+                socket.set_nonblocking(true)?;
+                Ok::<_, io::Error>(socket)
+            })
+            .await??;
+            return TcpStream::from_std(stream);
+        }
+    }
+    TcpStream::connect(addr).await
 }
 
 pub(crate) async fn hostname(name: &str, port: u16) -> io::Result<TcpStream> {
@@ -25,7 +50,7 @@ pub(crate) async fn hostname(name: &str, port: u16) -> io::Result<TcpStream> {
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "empty DNS answer"))?;
         let Some(second) = addresses.next() else {
-            return TcpStream::connect(first).await;
+            return address(first).await;
         };
         let (preferred, alternate): (Vec<_>, Vec<_>) = [first, second]
             .into_iter()

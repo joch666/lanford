@@ -43,7 +43,7 @@ pub(crate) async fn connect(
     target: &Target,
 ) -> Result<Box<ProxyClientStream<TcpStream>>> {
     let stream = match server.addr() {
-        ServerAddr::SocketAddr(addr) => TcpStream::connect(*addr).await?,
+        ServerAddr::SocketAddr(addr) => crate::dial::address(*addr).await?,
         ServerAddr::DomainName(name, port) => crate::dial::hostname(name, *port).await?,
     };
     stream.set_nodelay(true)?;

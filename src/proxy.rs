@@ -19,7 +19,7 @@ use crate::{
 };
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
-const DIAL: Duration = Duration::from_secs(10);
+pub(crate) const DIAL: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -267,16 +267,11 @@ async fn pump(
     Ok(())
 }
 
-// The scratch space belongs to one worker and never crosses a suspension.
-// Only an unwritten tail needs to stay with a backpressured connection.
-thread_local! {
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 64 * 1024]);
-}
-
 async fn transfer(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
+    use crate::buffer::Buffer;
     use std::{
         future::poll_fn,
         io,
@@ -286,32 +281,35 @@ async fn transfer(
     use tokio::io::ReadBuf;
     loop {
         let tail = poll_fn(|cx| {
-            SCRATCH.with_borrow_mut(|scratch| {
-                loop {
-                    let mut input = ReadBuf::new(scratch);
-                    ready!(Pin::new(&mut reader).poll_read(cx, &mut input))?;
-                    let mut bytes = input.filled();
-                    if bytes.is_empty() {
-                        return Poll::Ready(Ok::<_, io::Error>(None));
-                    }
-                    // Short writes are common with encrypted frames. Keep writing
-                    // in place until the socket or Tokio's cooperative budget stalls.
-                    while !bytes.is_empty() {
-                        match Pin::new(&mut writer).poll_write(cx, bytes) {
-                            Poll::Pending => return Poll::Ready(Ok(Some(bytes.to_vec()))),
-                            Poll::Ready(Ok(0)) => {
-                                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                            }
-                            Poll::Ready(result) => bytes = &bytes[result?..],
+            let mut block = Buffer::take();
+            loop {
+                let mut input = ReadBuf::new(&mut block.0[..64 * 1024]);
+                ready!(Pin::new(&mut reader).poll_read(cx, &mut input))?;
+                let mut bytes = input.filled();
+                let end = bytes.len();
+                if bytes.is_empty() {
+                    return Poll::Ready(Ok::<_, io::Error>(None));
+                }
+                // Short writes are common with encrypted frames. Keep writing
+                // in place until the socket or Tokio's cooperative budget stalls.
+                while !bytes.is_empty() {
+                    match Pin::new(&mut writer).poll_write(cx, bytes) {
+                        Poll::Pending => {
+                            let start = end - bytes.len();
+                            return Poll::Ready(Ok(Some(block.tail(start, end))));
                         }
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                        }
+                        Poll::Ready(result) => bytes = &bytes[result?..],
                     }
                 }
-            })
+            }
         })
         .await?;
         match tail {
             None => return writer.shutdown().await,
-            Some(bytes) => writer.write_all(&bytes).await?,
+            Some((block, range)) => writer.write_all(&block.0[range]).await?,
         }
     }
 }

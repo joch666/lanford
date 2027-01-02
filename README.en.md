@@ -99,6 +99,14 @@ python benches/compare.py --transport socks5 --rounds 3
 
 The script compares raw TCP and Lanford on loopback using temporary configurations. Use `--transport http` for HTTP CONNECT or add `--mihomo <path-to-binary>` to include a local reference. Use `--baseline <earlier-lanford-binary>` for paired runs or `--controller` to include connection metering. Each JSON line contains the run settings or one measurement. The results cover receiver throughput, process CPU time and memory, short connection latency, and failures. If local ports run out, wait for them to become available before repeating the test.
 
+For a UDP comparison, provide the path to a local Mihomo executable. This command runs 512 independent clients.
+
+```sh
+python benches/compare.py --mode udp --connections 512 --rate 20000 --seconds 3 --rounds 3 --mihomo /path/to/mihomo
+```
+
+Each proxied client completes a SOCKS5 UDP handshake and a warmup echo. The aggregate target is 20,000 datagrams per second with a 512-byte payload. The receiver checks the destination, sequence number and contents. `unsent` counts packets the generator could not send. `lost` counts sent packets with no reply by the receive deadline. `rtt_p99_us` measures from the send call to receipt. `p99_us` also includes dispatch delay. `rss_at_start` reports proxy resident memory in bytes after warmup.
+
 ## License
 
 [MIT](LICENSE)

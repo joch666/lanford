@@ -95,6 +95,14 @@ python benches/compare.py --transport socks5 --rounds 3
 
 脚本会对比裸 TCP 和 Lanford 的回环性能。可用 `--transport http` 测试 HTTP CONNECT，或用 `--mihomo <可执行文件路径>` 加入本地对照。可用 `--baseline <旧版 Lanford 路径>` 对照两个版本，加 `--controller` 测试启用连接统计时的性能。脚本仅使用临时配置。每行 JSON 记录一组参数或一次测量，包含接收端吞吐、进程 CPU 和内存、短连接延迟或失败数。出现端口不足时请等端口释放后重测。
 
+要比较 UDP 转发，请指定本地 Mihomo 可执行文件的路径。以下命令会启动 512 个独立客户端。
+
+```sh
+python benches/compare.py --mode udp --connections 512 --rate 20000 --seconds 3 --rounds 3 --mihomo /path/to/mihomo
+```
+
+每个客户端先完成 SOCKS5 UDP 握手和一次回显。所有客户端合计每秒计划发送 20,000 个 512 字节数据报，接收端核对目标、序号和内容。`unsent` 表示压测端没能发出的包，`lost` 表示已发出但在收包截止前未收到的包。`rtt_p99_us` 从调用发送到收到回包计时，`p99_us` 还包含发包调度等待。`rss_at_start` 为预热后代理进程的常驻内存，单位为字节。
+
 ## 许可证
 
 [MIT](LICENSE)
